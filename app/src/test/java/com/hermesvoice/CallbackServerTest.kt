@@ -2,6 +2,7 @@ package com.hermesvoice
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
@@ -9,6 +10,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
 
 class CallbackServerTest {
@@ -62,6 +64,45 @@ class CallbackServerTest {
             assertEquals("c2", result.code)
             assertEquals("s2", result.state)
         } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun idleSpeculativeConnectionDoesNotBlockValidCallback() = runBlocking {
+        val server = CallbackServer()
+        val port = server.start()
+        var idleSocket: Socket? = null
+        try {
+            val callbackDeferred = async(Dispatchers.IO) {
+                server.awaitCallback(timeoutMs = 5_000L)
+            }
+
+            // Open a speculative/preconnect socket that sends nothing and stays open.
+            idleSocket = withContext(Dispatchers.IO) {
+                Socket("127.0.0.1", port)
+            }
+            // Give the server a moment to accept socket 1 before opening socket 2.
+            delay(50L)
+
+            val startNs = System.nanoTime()
+            val (status, _, body) = withContext(Dispatchers.IO) {
+                httpGet("http://127.0.0.1:$port/callback?code=c2&state=s2")
+            }
+            val result = callbackDeferred.await()
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+            assertEquals(200, status)
+            assertTrue("Expected updated HTML copy, got $body", body.contains("Hermes Voice will finish connecting automatically"))
+            assertEquals("c2", result.code)
+            assertEquals("s2", result.state)
+            assertNull(result.error)
+            assertTrue("Speculative connection blocked callback: elapsed=${elapsedMs}ms", elapsedMs < 3_000L)
+        } finally {
+            try {
+                idleSocket?.close()
+            } catch (_: Exception) {
+            }
             server.close()
         }
     }

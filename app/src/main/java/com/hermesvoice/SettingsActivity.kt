@@ -2,12 +2,14 @@ package com.hermesvoice
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -46,6 +48,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -57,14 +60,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 class SettingsActivity : ComponentActivity() {
-    @Volatile
-    private var activeCallbackServer: CallbackServer? = null
+    private val resumeSeq = mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -94,9 +95,10 @@ class SettingsActivity : ComponentActivity() {
                 }
 
                 SettingsScreen(
+                    appContext = applicationContext,
                     settingsStore = settingsStore,
                     hermesClient = hermesClient,
-                    onRegisterServer = { server -> activeCallbackServer = server },
+                    resumeSeq = resumeSeq.intValue,
                     onOpenBrowser = { url ->
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                     },
@@ -110,26 +112,37 @@ class SettingsActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
-        activeCallbackServer?.close()
-        activeCallbackServer = null
-        super.onDestroy()
+    override fun onResume() {
+        super.onResume()
+        resumeSeq.intValue += 1
     }
 }
 
+private const val SETTINGS_LOG_TAG = "HermesVoice"
 private val ConnectedGreen = Color(0xFF7BE09C)
+
+private fun formatConnectedLabel(label: String): String {
+    val trimmed = label.trim()
+    return if (trimmed.isNotBlank() && trimmed != "Connected") {
+        "Connected as $trimmed"
+    } else {
+        "Connected"
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(
+    appContext: Context,
     settingsStore: SettingsStore,
     hermesClient: HermesClient,
-    onRegisterServer: (CallbackServer?) -> Unit,
+    resumeSeq: Int,
     onOpenBrowser: (String) -> Unit,
     onClose: () -> Unit,
     onOpenAppPermissions: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val authState by NativeAuthFlow.state.collectAsStateWithLifecycle()
 
     var serverUrl by remember { mutableStateOf(settingsStore.baseUrl) }
     var speakReplies by remember { mutableStateOf(settingsStore.speakReplies) }
@@ -138,12 +151,12 @@ private fun SettingsScreen(
     var isConnected by remember { mutableStateOf(settingsStore.hasAuth) }
     var accountLabel by remember { mutableStateOf(settingsStore.accountLabel) }
 
-    var connecting by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var isSuccess by remember { mutableStateOf(false) }
     var isNeutralStatus by remember { mutableStateOf(false) }
 
+    val connecting = authState is AuthFlowState.Waiting || authState is AuthFlowState.Exchanging
     val busy = connecting || testing
 
     fun syncConnectionState() {
@@ -151,9 +164,42 @@ private fun SettingsScreen(
         accountLabel = settingsStore.accountLabel
     }
 
-    fun formattedConnectedText(): String {
-        val label = accountLabel.trim()
-        return if (label.isNotBlank()) "Connected as $label" else "Connected"
+    LaunchedEffect(resumeSeq) {
+        syncConnectionState()
+    }
+
+    LaunchedEffect(authState) {
+        when (val state = authState) {
+            AuthFlowState.Idle -> {
+                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Idle")
+            }
+
+            is AuthFlowState.Waiting -> {
+                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Waiting")
+            }
+
+            AuthFlowState.Exchanging -> {
+                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Exchanging")
+            }
+
+            is AuthFlowState.Succeeded -> {
+                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Succeeded (${state.label})")
+                syncConnectionState()
+                isSuccess = true
+                isNeutralStatus = false
+                statusMessage = formatConnectedLabel(state.label)
+                NativeAuthFlow.reset()
+            }
+
+            is AuthFlowState.Failed -> {
+                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Failed (${state.message})")
+                syncConnectionState()
+                isSuccess = false
+                isNeutralStatus = false
+                statusMessage = state.message
+                NativeAuthFlow.reset()
+            }
+        }
     }
 
     fun persistSettings(requireValidUrl: Boolean): Boolean {
@@ -249,13 +295,14 @@ private fun SettingsScreen(
                 ) {
                     if (isConnected) {
                         Text(
-                            text = formattedConnectedText(),
+                            text = formatConnectedLabel(accountLabel),
                             style = MaterialTheme.typography.bodyMedium,
                             color = ConnectedGreen,
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(
                             onClick = {
+                                NativeAuthFlow.cancel(appContext)
                                 settingsStore.clearAuth()
                                 syncConnectionState()
                                 isSuccess = false
@@ -277,91 +324,24 @@ private fun SettingsScreen(
 
                 Button(
                     onClick = {
+                        Log.i(SETTINGS_LOG_TAG, "Settings: Connect tapped")
                         if (!persistSettings(requireValidUrl = true)) return@Button
-                        val baseUrl = settingsStore.baseUrl
-                        connecting = true
-                        isSuccess = false
-                        isNeutralStatus = true
-                        statusMessage = "Waiting for sign-in in your browser…"
-
-                        scope.launch {
-                            val server = CallbackServer()
-                            onRegisterServer(server)
-                            try {
-                                val port = withContext(Dispatchers.IO) { server.start() }
-                                // Keep PKCE verifier and state in memory only; never persist them.
-                                val verifier = Pkce.newVerifier()
-                                val challenge = Pkce.challengeS256(verifier)
-                                val state = Pkce.newState()
-                                val redirectUri = NativeAuthUrls.buildRedirectUri(port)
-                                val authorizeUrl = NativeAuthUrls.buildAuthorizeUrl(
-                                    baseUrl = baseUrl,
-                                    redirectUri = redirectUri,
-                                    codeChallenge = challenge,
-                                    state = state,
-                                )
-
-                                try {
-                                    onOpenBrowser(authorizeUrl)
-                                } catch (_: ActivityNotFoundException) {
-                                    isSuccess = false
-                                    isNeutralStatus = false
-                                    statusMessage = "No browser app found to open sign-in"
-                                    return@launch
-                                }
-
-                                val callback = server.awaitCallback()
-                                if (!callback.error.isNullOrBlank()) {
-                                    val detail = if (!callback.errorDescription.isNullOrBlank()) {
-                                        "${callback.error}: ${callback.errorDescription}"
-                                    } else {
-                                        callback.error
-                                    }
-                                    isSuccess = false
-                                    isNeutralStatus = false
-                                    statusMessage = "Sign-in failed: $detail"
-                                    return@launch
-                                }
-                                if (callback.state != state) {
-                                    isSuccess = false
-                                    isNeutralStatus = false
-                                    statusMessage = "Sign-in failed (state mismatch)"
-                                    return@launch
-                                }
-                                val code = callback.code
-                                if (code.isNullOrBlank()) {
-                                    isSuccess = false
-                                    isNeutralStatus = false
-                                    statusMessage = "Sign-in failed (missing authorization code)"
-                                    return@launch
-                                }
-
-                                isNeutralStatus = true
-                                statusMessage = "Signing in…"
-                                hermesClient.exchangeNativeCode(code, verifier)
-                                syncConnectionState()
-                                isSuccess = true
-                                isNeutralStatus = false
-                                statusMessage = formattedConnectedText()
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: AuthTimeoutException) {
-                                isSuccess = false
-                                isNeutralStatus = false
-                                statusMessage = e.message ?: AuthTimeoutException.DEFAULT_MESSAGE
-                            } catch (e: HermesException) {
-                                isSuccess = false
-                                isNeutralStatus = false
-                                statusMessage = e.message ?: "Sign-in failed"
-                            } catch (e: Exception) {
-                                isSuccess = false
-                                isNeutralStatus = false
-                                statusMessage = e.message ?: "Sign-in failed"
-                            } finally {
-                                server.close()
-                                onRegisterServer(null)
-                                connecting = false
-                            }
+                        statusMessage = null
+                        val authorizeUrl = try {
+                            NativeAuthFlow.begin(appContext, settingsStore.baseUrl)
+                        } catch (e: Exception) {
+                            isSuccess = false
+                            isNeutralStatus = false
+                            statusMessage = e.message ?: "Sign-in failed"
+                            return@Button
+                        }
+                        try {
+                            onOpenBrowser(authorizeUrl)
+                        } catch (_: ActivityNotFoundException) {
+                            NativeAuthFlow.cancel(appContext)
+                            isSuccess = false
+                            isNeutralStatus = false
+                            statusMessage = "No browser app found to open sign-in"
                         }
                     },
                     enabled = !busy,
@@ -376,6 +356,25 @@ private fun SettingsScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                     }
                     Text(if (isConnected) "Reconnect" else "Connect")
+                }
+
+                if (authState is AuthFlowState.Waiting) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(
+                            onClick = {
+                                Log.i(SETTINGS_LOG_TAG, "Settings: Cancel sign-in tapped")
+                                NativeAuthFlow.cancel(appContext)
+                                isSuccess = false
+                                isNeutralStatus = true
+                                statusMessage = "Sign-in cancelled"
+                            },
+                        ) {
+                            Text("Cancel sign-in")
+                        }
+                    }
                 }
 
                 if (isConnected) {
@@ -397,7 +396,7 @@ private fun SettingsScreen(
                                         syncConnectionState()
                                         isSuccess = true
                                         isNeutralStatus = false
-                                        statusMessage = formattedConnectedText()
+                                        statusMessage = formatConnectedLabel(accountLabel)
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (e: Exception) {
@@ -425,16 +424,43 @@ private fun SettingsScreen(
                 }
             }
 
-            if (statusMessage != null) {
-                Text(
-                    text = statusMessage!!,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = when {
-                        isSuccess -> ConnectedGreen
-                        isNeutralStatus -> MaterialTheme.colorScheme.onSurfaceVariant
-                        else -> MaterialTheme.colorScheme.error
-                    },
-                )
+            when (authState) {
+                is AuthFlowState.Waiting -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Waiting for sign-in in your browser…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "Your browser will return to Hermes Voice automatically. Keep the app in the background until it finishes.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                AuthFlowState.Exchanging -> {
+                    Text(
+                        text = "Signing in…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                else -> {
+                    if (statusMessage != null) {
+                        Text(
+                            text = statusMessage!!,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = when {
+                                isSuccess -> ConnectedGreen
+                                isNeutralStatus -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> MaterialTheme.colorScheme.error
+                            },
+                        )
+                    }
+                }
             }
 
             Row(

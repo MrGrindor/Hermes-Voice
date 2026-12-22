@@ -82,9 +82,18 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
    (optional, for "call <name>").
 5. Open **Hermes Voice** (or the assistant gesture) → gear icon → enter **Server URL** (use the gateway's
    public URL, e.g. `https://<machine>.<tailnet>.ts.net`, when one is configured) → tap **Connect**. The
-   system browser opens Hermes sign-in (Nous Portal OAuth or the gateway's provider chooser); once signed in,
-   return to the app to see **Connected as …**. Tokens refresh automatically, and you can **Disconnect** or
-   **Reconnect** from Settings at any time.
+   system browser opens Hermes sign-in (Nous Portal OAuth or the gateway's provider chooser). While the
+   browser is in front, Hermes Voice shows a **"Waiting for sign-in"** notification to keep the app awake in
+   the background. After login, the browser briefly visits `http://127.0.0.1:<port>/callback` — that page
+   (*"Signed in — you can close this tab. Hermes Voice will finish connecting automatically."*) is the
+   hand-off back to Hermes Voice (Hermes requires a loopback redirect for native apps, same as Hermes
+   Desktop); the app then signs in automatically and shows **Connected as …**. Tokens refresh automatically,
+   and you can **Disconnect** or **Reconnect** from Settings at any time.
+
+### Troubleshooting
+
+- If the browser ends on a `127.0.0.1` error page, the app was stopped/frozen — reopen Hermes Voice and tap
+  **Connect** again, and don't swipe Hermes Voice away while signing in.
 
 ## Usage
 
@@ -124,9 +133,13 @@ export PATH="$JAVA_HOME/bin:$PATH"
   unit-testable on the JVM).
 - `docs/SPEC.md` — full wire-protocol and behaviour spec (verified live against Hermes Agent 1.0.8).
   `docs/SPEC-oauth.md` — browser OAuth (PKCE + loopback callback + bearer tokens) auth layer spec.
+  `docs/SPEC-oauth-fix.md` — application-scoped sign-in flow, `AuthCallbackService` foreground service, and
+  concurrent callback server fix.
   `docs/SPEC-fixes.md` — the code-review fix pass.
 - Source layout (`app/src/main/java/com/hermesvoice/`): `MainActivity` (assist overlay UI), `VoiceViewModel`
-  (state machine), `SettingsActivity`, `NativeAuth` (PKCE + loopback OAuth callback server), `HermesClient`
+  (state machine), `SettingsActivity`, `NativeAuth` (PKCE + loopback OAuth callback server), `NativeAuthFlow`
+  (application-scoped OAuth state machine), `AuthCallbackService` (`dataSync` foreground service keeping the
+  process awake during browser sign-in), `HermesClient`
   (HTTP + WebSocket JSON-RPC), `VoiceRecorder` / `VoiceEndpointer` / `PcmFrameAssembler` / `WavEncoder`
   (audio), `Prompts`, `DeviceActionParser`, `DeviceActions`, `Reminders` (+ `ReminderReceiver`,
   `BootReceiver`), `SettingsStore`.
