@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hermes Voice</string>
+    <string name="settings_title">Settings</string>
+    <string name="not_configured_message">Connect to your Hermes gateway to start using Hermes Voice.</string>
+    <string name="open_settings">Open settings</string>
+    <string name="type_instead">Type instead…</string>
+    <string name="mic_permission_needed">Microphone permission needed</string>
+    <string name="open_app_settings">App settings</string>
+    <string name="retry">Retry</string>
+</resources>

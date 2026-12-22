@@ -1,0 +1,166 @@
+package com.hermesvoice
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DeviceActionParserTest {
+
+    @Test
+    fun singleBlockWithActionsObject() {
+        val raw = """
+            Setting a 5 minute pasta timer.
+            ```hermes-device
+            {"actions":[{"type":"set_timer","seconds":300,"label":"Pasta"}]}
+            ```
+        """.trimIndent()
+
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Setting a 5 minute pasta timer.", parsed.text)
+        assertEquals(1, parsed.actions.size)
+        assertEquals("set_timer", parsed.actions[0].type)
+        assertEquals(300, parsed.actions[0].intArg("seconds"))
+        assertEquals("Pasta", parsed.actions[0].stringArg("label"))
+    }
+
+    @Test
+    fun singleActionObjectWithoutWrapper() {
+        val raw = """
+            Turning the flashlight on.
+            ```hermes-device
+            {"type":"flashlight","on":true}
+            ```
+        """.trimIndent()
+
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Turning the flashlight on.", parsed.text)
+        assertEquals(1, parsed.actions.size)
+        assertEquals("flashlight", parsed.actions[0].type)
+        assertEquals(true, parsed.actions[0].booleanArg("on"))
+    }
+
+    @Test
+    fun multipleActionsInOneBlockAndAcrossBlocks() {
+        val raw = """
+            Got it.
+
+            ```hermes-device
+            {"actions":[{"type":"set_timer","seconds":"60","label":"Tea"},{"type":"flashlight","on":false}]}
+            ```
+
+            Also clearing reminders.
+
+            ```hermes-device
+            {"type":"cancel_reminders"}
+            ```
+        """.trimIndent()
+
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Got it.\n\nAlso clearing reminders.", parsed.text)
+        assertEquals(3, parsed.actions.size)
+        assertEquals("set_timer", parsed.actions[0].type)
+        assertEquals(60, parsed.actions[0].intArg("seconds"))
+        assertEquals("flashlight", parsed.actions[1].type)
+        assertEquals(false, parsed.actions[1].booleanArg("on"))
+        assertEquals("cancel_reminders", parsed.actions[2].type)
+    }
+
+    @Test
+    fun bareArrayBlock() {
+        val raw = """
+            Opening Spotify and searching.
+            ```hermes-device
+            [{"type":"open_app","name":"Spotify"},{"type":"web_search","query":"weather"}]
+            ```
+        """.trimIndent()
+
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Opening Spotify and searching.", parsed.text)
+        assertEquals(2, parsed.actions.size)
+        assertEquals("open_app", parsed.actions[0].type)
+        assertEquals("Spotify", parsed.actions[0].stringArg("name"))
+        assertEquals("web_search", parsed.actions[1].type)
+        assertEquals("weather", parsed.actions[1].stringArg("query"))
+    }
+
+    @Test
+    fun noBlockLeavesTextUnchanged() {
+        val raw = "The capital of France is Paris."
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals(raw, parsed.text)
+        assertTrue(parsed.actions.isEmpty())
+    }
+
+    @Test
+    fun malformedJsonBlockIsIgnoredAndStripped() {
+        val raw = """
+            Here is your answer.
+            ```hermes-device
+            {"actions": [not valid json}
+            ```
+            Anything else?
+        """.trimIndent()
+
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Here is your answer.\nAnything else?", parsed.text)
+        assertTrue(parsed.actions.isEmpty())
+    }
+
+    @Test
+    fun missingOrEmptyTypeIsIgnored() {
+        val raw = """
+            Done checking.
+            ```hermes-device
+            {"actions":[{"seconds":10},{"type":"   "},{"type":"set_alarm","hour":7,"minute":30}]}
+            ```
+        """.trimIndent()
+
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Done checking.", parsed.text)
+        assertEquals(1, parsed.actions.size)
+        assertEquals("set_alarm", parsed.actions[0].type)
+        assertEquals(7, parsed.actions[0].intArg("hour"))
+        assertEquals(30, parsed.actions[0].intArg("minute"))
+    }
+
+    @Test
+    fun crlfAndTrailingWhitespaceHandled() {
+        val raw = "Timer started.\r\n```hermes-device   \r\n{\"actions\":[{\"type\":\"set_timer\",\"seconds\":120}]}\r\n```  \r\n"
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Timer started.", parsed.text)
+        assertEquals(1, parsed.actions.size)
+        assertEquals("set_timer", parsed.actions[0].type)
+        assertEquals(120, parsed.actions[0].intArg("seconds"))
+    }
+
+    @Test
+    fun unclosedFenceParsesRestAsBody() {
+        val raw = "Calling Mom.\n```hermes-device\n{\"actions\":[{\"type\":\"call\",\"target\":\"Mom\"}]}"
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Calling Mom.", parsed.text)
+        assertEquals(1, parsed.actions.size)
+        assertEquals("call", parsed.actions[0].type)
+        assertEquals("Mom", parsed.actions[0].stringArg("target"))
+    }
+
+    @Test
+    fun cleanTextFallbackWhenOnlyActionBlockPresent() {
+        val raw = """
+            ```hermes-device
+            {"actions":[{"type":"flashlight","on":true}]}
+            ```
+        """.trimIndent()
+
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Done.", parsed.text)
+        assertEquals(1, parsed.actions.size)
+        assertEquals("flashlight", parsed.actions[0].type)
+    }
+
+    @Test
+    fun collapsesTripleNewlinesToDouble() {
+        val raw = "Line one.\n\n\n\nLine two."
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Line one.\n\nLine two.", parsed.text)
+    }
+}
