@@ -163,4 +163,77 @@ class DeviceActionParserTest {
         val parsed = DeviceActionParser.parse(raw)
         assertEquals("Line one.\n\nLine two.", parsed.text)
     }
+
+    @Test
+    fun capsActionsAtFiveInOrder() {
+        val raw = """
+            Running actions.
+            ```hermes-device
+            {"actions":[
+                {"type":"set_timer","seconds":10,"label":"A"},
+                {"type":"set_timer","seconds":20,"label":"B"},
+                {"type":"set_timer","seconds":30,"label":"C"},
+                {"type":"set_timer","seconds":40,"label":"D"},
+                {"type":"set_timer","seconds":50,"label":"E"},
+                {"type":"set_timer","seconds":60,"label":"F"},
+                {"type":"set_timer","seconds":70,"label":"G"}
+            ]}
+            ```
+        """.trimIndent()
+
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Running actions.", parsed.text)
+        assertEquals(5, parsed.actions.size)
+        assertEquals(listOf("A", "B", "C", "D", "E"), parsed.actions.map { it.stringArg("label") })
+    }
+
+    @Test
+    fun deduplicatesExactActionsPreservingFirstOccurrence() {
+        val raw = """
+            Doing tasks.
+            ```hermes-device
+            {"actions":[
+                {"type":"set_timer","seconds":60,"label":"Tea"},
+                {"type":"flashlight","on":true},
+                {"label":"Tea","seconds":60,"type":"set_timer"},
+                {"type":"set_timer","seconds":120,"label":"Tea"},
+                {"type":"flashlight","on":true},
+                {"type":"open_app","name":"Clock"},
+                {"type":"web_search","query":"news"},
+                {"type":"cancel_reminders"},
+                {"type":"open_app","name":"Maps"}
+            ]}
+            ```
+        """.trimIndent()
+
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals(5, parsed.actions.size)
+        assertEquals("set_timer", parsed.actions[0].type)
+        assertEquals(60, parsed.actions[0].intArg("seconds"))
+        assertEquals("flashlight", parsed.actions[1].type)
+        assertEquals("set_timer", parsed.actions[2].type)
+        assertEquals(120, parsed.actions[2].intArg("seconds"))
+        assertEquals("open_app", parsed.actions[3].type)
+        assertEquals("Clock", parsed.actions[3].stringArg("name"))
+        assertEquals("web_search", parsed.actions[4].type)
+    }
+
+    @Test
+    fun deeplyNestedJsonBlockIsIgnoredWithoutCrashing() {
+        val deepArray = "[".repeat(2000) + "]".repeat(2000)
+        val deepObject = "{\"a\":".repeat(100) + "1" + "}".repeat(100)
+        val raw = """
+            Safe reply text.
+            ```hermes-device
+            $deepArray
+            ```
+            ```hermes-device
+            $deepObject
+            ```
+        """.trimIndent()
+
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Safe reply text.", parsed.text)
+        assertTrue(parsed.actions.isEmpty())
+    }
 }

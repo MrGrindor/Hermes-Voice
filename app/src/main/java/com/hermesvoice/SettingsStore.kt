@@ -46,6 +46,100 @@ object ServerUrl {
             else -> throw IllegalArgumentException("Unsupported URL scheme: $normalized")
         }
     }
+
+    fun isInsecurePublicHttpUrl(raw: String): Boolean {
+        val normalized = try {
+            normalizeBaseUrl(raw)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        if (!normalized.startsWith("http://")) return false
+        val host = try {
+            URI(normalized).host
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        return !isPrivateHost(host)
+    }
+
+    fun isPrivateHost(rawHost: String): Boolean {
+        var host = rawHost.trim().lowercase()
+        if (host.startsWith("[") && host.endsWith("]")) {
+            host = host.substring(1, host.length - 1)
+        }
+        val zoneIdx = host.indexOf('%')
+        if (zoneIdx >= 0) {
+            host = host.substring(0, zoneIdx)
+        }
+        host = host.trimEnd('.')
+        if (host.isEmpty()) return false
+
+        if (host == "localhost") return true
+        if (host.endsWith(".local") && host.length > ".local".length) return true
+        if (host.endsWith(".ts.net") && host.length > ".ts.net".length) return true
+
+        parseIpv4(host)?.let { octets ->
+            return octets[0] == 127 ||
+                octets[0] == 10 ||
+                (octets[0] == 192 && octets[1] == 168) ||
+                (octets[0] == 172 && octets[1] in 16..31)
+        }
+
+        if (host.contains(':')) {
+            val groups = parseIpv6Groups(host) ?: return false
+            val isLoopback = (0..6).all { groups[it] == 0 } && groups[7] == 1
+            val isUla = (groups[0] and 0xFE00) == 0xFC00 // fc00::/7
+            val isLinkLocal = (groups[0] and 0xFFC0) == 0xFE80 // fe80::/10
+            return isLoopback || isUla || isLinkLocal
+        }
+
+        return false
+    }
+
+    private fun parseIpv4(host: String): IntArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val octets = IntArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.any { it !in '0'..'9' }) return null
+            val v = part.toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            octets[i] = v
+        }
+        return octets
+    }
+
+    private fun parseIpv6Groups(host: String): IntArray? {
+        val halves = host.split("::")
+        if (halves.size > 2) return null
+
+        fun parsePart(part: String): List<Int>? {
+            if (part.isEmpty()) return emptyList()
+            val items = part.split(':')
+            val out = ArrayList<Int>(items.size)
+            for (item in items) {
+                if (item.isEmpty() || item.length > 4) return null
+                val v = item.toIntOrNull(16) ?: return null
+                if (v !in 0..0xFFFF) return null
+                out.add(v)
+            }
+            return out
+        }
+
+        val left = parsePart(halves[0]) ?: return null
+        if (halves.size == 1) {
+            if (left.size != 8) return null
+            return left.toIntArray()
+        }
+        val right = parsePart(halves[1]) ?: return null
+        val missing = 8 - left.size - right.size
+        if (missing < 1) return null
+        val groups = IntArray(8)
+        for (i in left.indices) groups[i] = left[i]
+        for (i in right.indices) groups[left.size + missing + i] = right[i]
+        return groups
+    }
 }
 
 class SettingsStore(context: Context) {

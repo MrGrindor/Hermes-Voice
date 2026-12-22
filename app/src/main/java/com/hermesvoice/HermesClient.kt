@@ -1,6 +1,7 @@
 package com.hermesvoice
 
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
@@ -348,6 +349,8 @@ class HermesClient(
                     } else {
                         settings.clearSession()
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {
                     settings.clearSession()
                 }
@@ -489,12 +492,28 @@ class HermesClient(
         fun extractCookieHeader(setCookieHeaders: List<String>): String {
             val byName = LinkedHashMap<String, String>()
             for (raw in setCookieHeaders) {
-                val pair = raw.substringBefore(';').trim()
+                val parts = raw.split(';')
+                val pair = parts.firstOrNull()?.trim().orEmpty()
                 val eq = pair.indexOf('=')
-                if (eq > 0) {
-                    val name = pair.substring(0, eq).trim()
-                    byName[name] = pair
+                if (eq <= 0) continue
+                val name = pair.substring(0, eq).trim()
+                val value = pair.substring(eq + 1).trim()
+                if (name.isEmpty() || value.isEmpty()) continue
+
+                val isExpired = parts.drop(1).any { attr ->
+                    val attrEq = attr.indexOf('=')
+                    if (attrEq <= 0) {
+                        false
+                    } else {
+                        val attrName = attr.substring(0, attrEq).trim()
+                        val attrVal = attr.substring(attrEq + 1).trim()
+                        attrName.equals("max-age", ignoreCase = true) &&
+                            (attrVal == "0" || (attrVal.toLongOrNull()?.let { it <= 0L } == true))
+                    }
                 }
+                if (isExpired) continue
+
+                byName[name] = pair
             }
             return byName.values.joinToString("; ")
         }

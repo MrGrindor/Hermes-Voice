@@ -61,6 +61,8 @@ data class ParsedReply(
  * without Android's stubbed android.jar or extra test dependencies.
  */
 object DeviceActionParser {
+    const val MAX_ACTIONS_PER_REPLY = 5
+
     private val OPEN_FENCE = Regex("^\\s*```hermes-device\\s*$")
     private val CLOSE_FENCE = Regex("^\\s*```\\s*$")
     private val MULTI_NEWLINES = Regex("\n{3,}")
@@ -71,6 +73,7 @@ object DeviceActionParser {
 
         val keptLines = mutableListOf<String>()
         val actions = mutableListOf<DeviceAction>()
+        val seenActions = HashSet<DeviceAction>()
 
         var inBlock = false
         val blockLines = mutableListOf<String>()
@@ -85,7 +88,7 @@ object DeviceActionParser {
                 }
             } else {
                 if (CLOSE_FENCE.matches(line)) {
-                    extractActions(blockLines.joinToString("\n"), actions)
+                    extractActions(blockLines.joinToString("\n"), actions, seenActions)
                     blockLines.clear()
                     inBlock = false
                 } else {
@@ -96,7 +99,7 @@ object DeviceActionParser {
 
         // Unclosed fence: treat the rest of the text as the block body.
         if (inBlock) {
-            extractActions(blockLines.joinToString("\n"), actions)
+            extractActions(blockLines.joinToString("\n"), actions, seenActions)
         }
 
         val cleaned = keptLines
@@ -108,13 +111,25 @@ object DeviceActionParser {
         return ParsedReply(text = finalText, actions = actions)
     }
 
-    private fun extractActions(body: String, out: MutableList<DeviceAction>) {
+    private fun extractActions(
+        body: String,
+        out: MutableList<DeviceAction>,
+        seen: MutableSet<DeviceAction>,
+    ) {
         val trimmed = body.trim()
         if (trimmed.isEmpty()) return
         val parsed = try {
             MiniJson.parse(trimmed)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             return
+        }
+
+        fun record(item: Any?) {
+            if (out.size >= MAX_ACTIONS_PER_REPLY) return
+            val action = toAction(item) ?: return
+            if (seen.add(action)) {
+                out.add(action)
+            }
         }
 
         when (parsed) {
@@ -124,15 +139,15 @@ object DeviceActionParser {
                 val actionsField = obj["actions"]
                 if (actionsField is List<*>) {
                     for (item in actionsField) {
-                        toAction(item)?.let { out.add(it) }
+                        record(item)
                     }
                 } else {
-                    toAction(obj)?.let { out.add(it) }
+                    record(obj)
                 }
             }
             is List<*> -> {
                 for (item in parsed) {
-                    toAction(item)?.let { out.add(it) }
+                    record(item)
                 }
             }
         }
@@ -150,6 +165,8 @@ object DeviceActionParser {
 }
 
 internal object MiniJson {
+    const val MAX_DEPTH = 64
+
     fun parse(input: String): Any? {
         val parser = Parser(input)
         val value = parser.parseValue()
@@ -162,6 +179,7 @@ internal object MiniJson {
 
     private class Parser(private val s: String) {
         var pos: Int = 0
+        private var depth: Int = 0
 
         fun skipWhitespace() {
             while (pos < s.length && s[pos].isJsonWhitespace()) {
@@ -185,53 +203,69 @@ internal object MiniJson {
         }
 
         private fun parseObject(): Map<String, Any?> {
-            expect('{')
-            skipWhitespace()
-            val result = LinkedHashMap<String, Any?>()
-            if (pos < s.length && s[pos] == '}') {
-                pos++
-                return result
+            if (depth >= MAX_DEPTH) {
+                throw IllegalArgumentException("JSON nesting depth limit ($MAX_DEPTH) exceeded")
             }
-            while (true) {
+            depth++
+            try {
+                expect('{')
                 skipWhitespace()
-                val key = parseString()
-                skipWhitespace()
-                expect(':')
-                val value = parseValue()
-                result[key] = value
-                skipWhitespace()
-                if (pos >= s.length) throw IllegalArgumentException("Unterminated object")
-                when (s[pos]) {
-                    ',' -> pos++
-                    '}' -> {
-                        pos++
-                        return result
-                    }
-                    else -> throw IllegalArgumentException("Expected ',' or '}' at $pos")
+                val result = LinkedHashMap<String, Any?>()
+                if (pos < s.length && s[pos] == '}') {
+                    pos++
+                    return result
                 }
+                while (true) {
+                    skipWhitespace()
+                    val key = parseString()
+                    skipWhitespace()
+                    expect(':')
+                    val value = parseValue()
+                    result[key] = value
+                    skipWhitespace()
+                    if (pos >= s.length) throw IllegalArgumentException("Unterminated object")
+                    when (s[pos]) {
+                        ',' -> pos++
+                        '}' -> {
+                            pos++
+                            return result
+                        }
+                        else -> throw IllegalArgumentException("Expected ',' or '}' at $pos")
+                    }
+                }
+            } finally {
+                depth--
             }
         }
 
         private fun parseArray(): List<Any?> {
-            expect('[')
-            skipWhitespace()
-            val result = ArrayList<Any?>()
-            if (pos < s.length && s[pos] == ']') {
-                pos++
-                return result
+            if (depth >= MAX_DEPTH) {
+                throw IllegalArgumentException("JSON nesting depth limit ($MAX_DEPTH) exceeded")
             }
-            while (true) {
-                result.add(parseValue())
+            depth++
+            try {
+                expect('[')
                 skipWhitespace()
-                if (pos >= s.length) throw IllegalArgumentException("Unterminated array")
-                when (s[pos]) {
-                    ',' -> pos++
-                    ']' -> {
-                        pos++
-                        return result
-                    }
-                    else -> throw IllegalArgumentException("Expected ',' or ']' at $pos")
+                val result = ArrayList<Any?>()
+                if (pos < s.length && s[pos] == ']') {
+                    pos++
+                    return result
                 }
+                while (true) {
+                    result.add(parseValue())
+                    skipWhitespace()
+                    if (pos >= s.length) throw IllegalArgumentException("Unterminated array")
+                    when (s[pos]) {
+                        ',' -> pos++
+                        ']' -> {
+                            pos++
+                            return result
+                        }
+                        else -> throw IllegalArgumentException("Expected ',' or ']' at $pos")
+                    }
+                }
+            } finally {
+                depth--
             }
         }
 

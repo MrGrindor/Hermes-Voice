@@ -92,9 +92,11 @@ class DeviceActions(context: Context) {
         if (text.isEmpty()) return "Unsupported: set_reminder"
 
         val now = System.currentTimeMillis()
-        val triggerAt = computeReminderTriggerAt(action, now)
-            ?: return "Reminder time is in the past"
-        if (triggerAt <= now) return "Reminder time is in the past"
+        val triggerAt = when (val result = computeReminderTriggerAt(action, now)) {
+            is ReminderTimeResult.Valid -> result.triggerAt
+            is ReminderTimeResult.InPast -> return "Reminder time is in the past"
+            is ReminderTimeResult.Unparseable -> return "Couldn't understand reminder time"
+        }
 
         val id = Reminders.newId()
         Reminders.schedule(appContext, id, text, triggerAt)
@@ -107,20 +109,39 @@ class DeviceActions(context: Context) {
         } else {
             DateTimeFormatter.ofPattern("MMM d, HH:mm", Locale.getDefault())
         }
-        return "Reminder set · $text · ${zdt.format(formatter)}"
+        val baseResult = "Reminder set · $text · ${zdt.format(formatter)}"
+        return if (Reminders.canPostNotifications(appContext)) {
+            baseResult
+        } else {
+            "$baseResult · notifications off"
+        }
     }
 
-    private fun computeReminderTriggerAt(action: DeviceAction, nowMs: Long): Long? {
-        action.doubleArg("in_seconds")?.let { sec ->
-            if (sec > 0.0) return nowMs + (sec * 1000.0).toLong()
-            return null
+    private sealed class ReminderTimeResult {
+        data class Valid(val triggerAt: Long) : ReminderTimeResult()
+        data object InPast : ReminderTimeResult()
+        data object Unparseable : ReminderTimeResult()
+    }
+
+    private fun computeReminderTriggerAt(action: DeviceAction, nowMs: Long): ReminderTimeResult {
+        if (action.args["in_seconds"] != null) {
+            val sec = action.doubleArg("in_seconds")
+            if (sec == null || !sec.isFinite()) return ReminderTimeResult.Unparseable
+            if (sec <= 0.0) return ReminderTimeResult.InPast
+            val triggerAt = nowMs + (sec * 1000.0).toLong()
+            return if (triggerAt > nowMs) ReminderTimeResult.Valid(triggerAt) else ReminderTimeResult.InPast
         }
-        action.doubleArg("in_minutes")?.let { min ->
-            if (min > 0.0) return nowMs + (min * 60_000.0).toLong()
-            return null
+        if (action.args["in_minutes"] != null) {
+            val min = action.doubleArg("in_minutes")
+            if (min == null || !min.isFinite()) return ReminderTimeResult.Unparseable
+            if (min <= 0.0) return ReminderTimeResult.InPast
+            val triggerAt = nowMs + (min * 60_000.0).toLong()
+            return if (triggerAt > nowMs) ReminderTimeResult.Valid(triggerAt) else ReminderTimeResult.InPast
         }
-        val iso = action.stringArg("when_iso")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return parseIsoTimestamp(iso)
+        val iso = action.stringArg("when_iso")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return ReminderTimeResult.Unparseable
+        val triggerAt = parseIsoTimestamp(iso) ?: return ReminderTimeResult.Unparseable
+        return if (triggerAt > nowMs) ReminderTimeResult.Valid(triggerAt) else ReminderTimeResult.InPast
     }
 
     private fun parseIsoTimestamp(iso: String): Long? {

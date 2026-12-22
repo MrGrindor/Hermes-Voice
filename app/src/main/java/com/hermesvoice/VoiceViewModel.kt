@@ -403,6 +403,17 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         activeJob?.cancel()
         activeJob = null
         stopPlayback()
+        _uiState.update { cur ->
+            if (cur.phase == VoicePhase.Listening) {
+                cur.copy(
+                    phase = VoicePhase.Idle,
+                    statusText = if (cur.isConfigured) "Ready" else "Not configured",
+                    micLevel = 0f,
+                )
+            } else {
+                cur
+            }
+        }
     }
 
     private fun stopPlayback() {

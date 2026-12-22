@@ -85,11 +85,24 @@ object Reminders {
     fun rescheduleAll(context: Context) {
         val appContext = context.applicationContext
         val now = System.currentTimeMillis()
-        val future = loadAll(appContext).filter { it.triggerAt > now }
-        saveAll(appContext, future)
-        for (entry in future) {
-            scheduleAlarm(appContext, entry.id, entry.triggerAt)
+        val entries = loadAll(appContext)
+        saveAll(appContext, entries)
+        for (entry in entries) {
+            val alarmAt = if (entry.triggerAt <= now) now + 1_000L else entry.triggerAt
+            scheduleAlarm(appContext, entry.id, alarmAt)
         }
+    }
+
+    fun canPostNotifications(context: Context): Boolean {
+        val notifManager = NotificationManagerCompat.from(context)
+        if (!notifManager.areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        return true
     }
 
     fun removeById(context: Context, id: String): ReminderEntry? {
@@ -151,17 +164,11 @@ object Reminders {
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val id = intent.getStringExtra(Reminders.EXTRA_REMINDER_ID) ?: return
+        if (!Reminders.canPostNotifications(context)) return
+
         val entry = Reminders.removeById(context, id) ?: return
 
         val notifManager = NotificationManagerCompat.from(context)
-        if (!notifManager.areNotificationsEnabled()) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-
         Reminders.ensureChannel(context)
         val contentIntent = PendingIntent.getActivity(
             context,

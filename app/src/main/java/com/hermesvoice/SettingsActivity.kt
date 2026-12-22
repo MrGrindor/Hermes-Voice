@@ -1,9 +1,12 @@
 package com.hermesvoice
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -38,6 +41,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -89,6 +93,10 @@ class SettingsActivity : ComponentActivity() {
                     settingsStore = settingsStore,
                     hermesClient = hermesClient,
                     onClose = { finish() },
+                    onOpenAppPermissions = {
+                        val uri = Uri.fromParts("package", packageName, null)
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri))
+                    },
                 )
             }
         }
@@ -101,6 +109,7 @@ private fun SettingsScreen(
     settingsStore: SettingsStore,
     hermesClient: HermesClient,
     onClose: () -> Unit,
+    onOpenAppPermissions: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
 
@@ -178,12 +187,22 @@ private fun SettingsScreen(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            val showHttpWarning = ServerUrl.isInsecurePublicHttpUrl(serverUrl)
             OutlinedTextField(
                 value = serverUrl,
                 onValueChange = { serverUrl = it },
                 label = { Text("Server URL") },
                 placeholder = { Text("https://your-machine.tailnet.ts.net") },
-                supportingText = { Text("e.g. https://host.tailnet.ts.net or http://192.168.1.50:30629") },
+                supportingText = {
+                    if (showHttpWarning) {
+                        Text(
+                            text = "Unencrypted http:// — your password is sent in clear text. Use https:// (e.g. Tailscale Serve) unless this is a private LAN.",
+                            color = Color(0xFFFFB74D),
+                        )
+                    } else {
+                        Text("e.g. https://host.tailnet.ts.net or http://192.168.1.50:30629")
+                    }
+                },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth(),
@@ -338,6 +357,22 @@ private fun SettingsScreen(
                     modifier = Modifier.weight(1f),
                 ) {
                     Text("New conversation")
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Call by contact name needs Contacts permission.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onOpenAppPermissions) {
+                    Text("App permissions")
                 }
             }
         }

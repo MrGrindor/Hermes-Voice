@@ -35,8 +35,11 @@ class VoiceEndpointer(
             if (speechMs >= minSpeechMs) {
                 speechDetected = true
             }
-        } else if (speechDetected) {
-            continuousSilenceMs += frameMs
+        } else {
+            speechMs = 0L
+            if (speechDetected) {
+                continuousSilenceMs += frameMs
+            }
         }
 
         if (elapsedMs >= maxDurationMs) {

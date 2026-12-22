@@ -59,9 +59,18 @@ class VoiceRecorder {
         }
 
         val endpointer = VoiceEndpointer()
+        val assembler = PcmFrameAssembler(CHUNK_SAMPLES)
         val chunks = ArrayList<ShortArray>()
         var totalSamples = 0
         val readBuf = ShortArray(CHUNK_SAMPLES)
+
+        fun flushRemainder() {
+            val remainder = assembler.flush()
+            if (remainder != null && remainder.isNotEmpty()) {
+                chunks.add(remainder)
+                totalSamples += remainder.size
+            }
+        }
 
         try {
             recorder.startRecording()
@@ -72,29 +81,43 @@ class VoiceRecorder {
                 }
                 if (read == 0) continue
 
-                val frame = readBuf.copyOf(read)
-                chunks.add(frame)
-                totalSamples += read
+                val frames = assembler.append(readBuf, read)
+                for (frame in frames) {
+                    chunks.add(frame)
+                    totalSamples += frame.size
 
-                val rms = VoiceEndpointer.computeRms(frame)
-                val level = (rms / 5000.0).toFloat().coerceIn(0f, 1f)
-                onLevel(level)
+                    val rms = VoiceEndpointer.computeRms(frame)
+                    val level = (rms / 5000.0).toFloat().coerceIn(0f, 1f)
+                    onLevel(level)
+
+                    if (stopRequested.get()) {
+                        flushRemainder()
+                        return@withContext if (totalSamples > 0) {
+                            RecordingResult.Recorded(flatten(chunks, totalSamples))
+                        } else {
+                            RecordingResult.NoSpeech
+                        }
+                    }
+
+                    when (endpointer.onFrame(frame)) {
+                        VoiceEndpointer.Decision.CONTINUE -> Unit
+                        VoiceEndpointer.Decision.DONE -> {
+                            flushRemainder()
+                            return@withContext RecordingResult.Recorded(flatten(chunks, totalSamples))
+                        }
+                        VoiceEndpointer.Decision.NO_SPEECH_TIMEOUT -> {
+                            flushRemainder()
+                            return@withContext RecordingResult.NoSpeech
+                        }
+                    }
+                }
 
                 if (stopRequested.get()) {
+                    flushRemainder()
                     return@withContext if (totalSamples > 0) {
                         RecordingResult.Recorded(flatten(chunks, totalSamples))
                     } else {
                         RecordingResult.NoSpeech
-                    }
-                }
-
-                when (endpointer.onFrame(frame)) {
-                    VoiceEndpointer.Decision.CONTINUE -> Unit
-                    VoiceEndpointer.Decision.DONE -> {
-                        return@withContext RecordingResult.Recorded(flatten(chunks, totalSamples))
-                    }
-                    VoiceEndpointer.Decision.NO_SPEECH_TIMEOUT -> {
-                        return@withContext RecordingResult.NoSpeech
                     }
                 }
             }

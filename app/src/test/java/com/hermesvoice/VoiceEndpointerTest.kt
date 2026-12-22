@@ -1,6 +1,8 @@
 package com.hermesvoice
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VoiceEndpointerTest {
@@ -98,5 +100,39 @@ class VoiceEndpointerTest {
         assertEquals(0.0, VoiceEndpointer.computeRms(ShortArray(0)), 0.001)
         assertEquals(0.0, VoiceEndpointer.computeRms(silentFrame), 0.001)
         assertEquals(2000.0, VoiceEndpointer.computeRms(speechFrame), 0.001)
+    }
+
+    @Test
+    fun scatteredShortNoiseBurstsDoNotCountAsSpeech() {
+        val ep = VoiceEndpointer()
+        // Repeat 200 ms burst + 100 ms silence (20 cycles = 6000 ms total).
+        // Each burst is < minSpeechMs (300 ms), so speechMs resets on silence and never triggers.
+        repeat(19) {
+            assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(speechFrame))
+            assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(speechFrame))
+            assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(silentFrame))
+        }
+        assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(speechFrame))
+        assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(speechFrame))
+        assertEquals(VoiceEndpointer.Decision.NO_SPEECH_TIMEOUT, ep.onFrame(silentFrame))
+        assertFalse(ep.speechDetected)
+        assertEquals(6000L, ep.elapsedMs)
+    }
+
+    @Test
+    fun continuous300msBurstCountsAsSpeech() {
+        val ep = VoiceEndpointer()
+        // Initial scattered noise burst (200 ms) followed by silence should not count yet.
+        repeat(2) { assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(speechFrame)) }
+        assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(silentFrame))
+        assertFalse(ep.speechDetected)
+
+        // Now a continuous 300 ms burst triggers speechDetected.
+        repeat(3) { assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(speechFrame)) }
+        assertTrue(ep.speechDetected)
+
+        // Followed by 1200 ms of silence -> DONE.
+        repeat(11) { assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(silentFrame)) }
+        assertEquals(VoiceEndpointer.Decision.DONE, ep.onFrame(silentFrame))
     }
 }

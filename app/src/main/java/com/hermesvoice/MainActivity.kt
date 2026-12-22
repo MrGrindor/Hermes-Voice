@@ -69,6 +69,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -104,19 +106,34 @@ class MainActivity : ComponentActivity() {
     private val viewModel: VoiceViewModel by viewModels()
     private val launchedFromAssistState = mutableStateOf(false)
     private val assistTriggerSeq = mutableIntStateOf(0)
+    private val pendingPromptState = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Reminders.rescheduleAll(applicationContext)
-        updateAssistState(intent)
+        if (savedInstanceState == null) {
+            updateAssistState(intent)
+        } else {
+            launchedFromAssistState.value = intent?.action == Intent.ACTION_ASSIST
+        }
 
         setContent {
             HermesTheme {
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
                 val launchedFromAssist by launchedFromAssistState
                 val triggerSeq by assistTriggerSeq
+                val pendingPrompt by pendingPromptState
 
                 var autoDismissCancelled by remember { mutableStateOf(false) }
+
+                // Integration hook: `am start … --es prompt "…"` (or a shortcut) submits text directly.
+                LaunchedEffect(pendingPrompt) {
+                    val prompt = pendingPrompt?.trim()
+                    if (!prompt.isNullOrEmpty()) {
+                        pendingPromptState.value = null
+                        viewModel.submitText(prompt)
+                    }
+                }
 
                 val micPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission(),
@@ -148,14 +165,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Auto-start listening when opened via ACTION_ASSIST and auto_listen is enabled.
+                // Auto-start listening only for fresh ACTION_ASSIST launches or onNewIntent.
                 LaunchedEffect(triggerSeq) {
+                    if (triggerSeq == 0) return@LaunchedEffect
                     val settings = viewModel.settingsStore
-                    val willRequestMic = launchedFromAssist &&
-                        settings.isConfigured &&
-                        settings.autoListen &&
-                        !hasMicPermission()
-
                     if (launchedFromAssist && settings.isConfigured && settings.autoListen) {
                         if (hasMicPermission()) {
                             viewModel.startListening()
@@ -163,9 +176,17 @@ class MainActivity : ComponentActivity() {
                             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         }
                     }
+                }
 
-                    // Request POST_NOTIFICATIONS once on first launch when not simultaneously
-                    // requesting RECORD_AUDIO.
+                // Request POST_NOTIFICATIONS once on first launch when not simultaneously
+                // requesting RECORD_AUDIO.
+                LaunchedEffect(Unit) {
+                    val settings = viewModel.settingsStore
+                    val willRequestMic = triggerSeq > 0 &&
+                        launchedFromAssist &&
+                        settings.isConfigured &&
+                        settings.autoListen &&
+                        !hasMicPermission()
                     if (!willRequestMic &&
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         !settings.askedNotificationPermission
@@ -253,10 +274,25 @@ class MainActivity : ComponentActivity() {
         viewModel.refreshConfiguration()
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (viewModel.uiState.value.phase == VoicePhase.Listening) {
+            viewModel.cancelActiveWork()
+        }
+    }
+
     private fun updateAssistState(intent: Intent?) {
         val isAssist = intent?.action == Intent.ACTION_ASSIST
         launchedFromAssistState.value = isAssist
-        assistTriggerSeq.intValue += 1
+        if (isAssist) {
+            assistTriggerSeq.intValue += 1
+        }
+        intent?.getStringExtra(EXTRA_PROMPT)?.let { pendingPromptState.value = it }
+    }
+
+    companion object {
+        /** Optional text prompt submitted on launch (automation / shortcut hook). */
+        const val EXTRA_PROMPT = "prompt"
     }
 }
 
@@ -274,6 +310,8 @@ private fun AssistantOverlay(
     onRetry: () -> Unit,
 ) {
     var inputText by remember { mutableStateOf("") }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     Box(
         modifier = Modifier
@@ -282,7 +320,11 @@ private fun AssistantOverlay(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = onDismiss,
+                onClick = {
+                    if (state.phase == VoicePhase.Idle || state.phase == VoicePhase.Error) {
+                        onDismiss()
+                    }
+                },
             ),
         contentAlignment = Alignment.BottomCenter,
     ) {
@@ -535,6 +577,8 @@ private fun AssistantOverlay(
                         val trimmed = inputText.trim()
                         if (trimmed.isNotEmpty()) {
                             inputText = ""
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
                             onSendText(trimmed)
                         }
                     }

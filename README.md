@@ -1,0 +1,143 @@
+# Hermes Voice
+
+An Android voice-assistant app that makes your **Hermes Agent** the phone's **default digital assistant**.
+
+It targets **GrapheneOS** (AOSP, no Google Play Services, no Google STT/TTS): the app is a thin voice client,
+and all intelligence, speech-to-text, text-to-speech and memory stay on your Hermes gateway.
+
+![Hermes Voice assistant card](docs/screenshots/assistant-card.png)
+![Hermes Voice settings](docs/screenshots/settings.png)
+
+## What it does
+
+- **Assistant role**: implements `android.intent.action.ASSIST`; selectable in
+  **Settings → Apps → Default apps → Digital assistant app** (GrapheneOS/AOSP).
+- **Voice in**: records with `AudioRecord`, energy-based end-pointing (auto-stop on silence), uploads WAV to the
+  Hermes gateway's `/api/audio/transcribe` (whatever STT the gateway is configured with — e.g. local whisper).
+- **Brain**: drives the real Hermes agent over the gateway WebSocket JSON-RPC protocol
+  (`session.create` / `session.resume` → `prompt.submit` → `message.delta` / `message.complete`), so the
+  assistant has your agent's memory, skills, tools and session history. A `hermes-voice` conversation persists
+  across turns (shared with Hermes Desktop/Webapp).
+- **Voice out**: `/api/audio/speak` (gateway TTS) played with `MediaPlayer`. Can be turned off in Settings.
+- **Phone actions**: Hermes emits a fenced ```` ```hermes-device ```` JSON block; the app parses and executes it
+  natively. A system prompt hint in every turn tells the agent which actions exist and to keep replies short.
+
+| Action | Example utterance | What happens |
+|---|---|---|
+| `set_timer` | "Set a timer for 5 minutes for pasta" | `AlarmClock.ACTION_SET_TIMER` → system Clock timer |
+| `set_alarm` | "Set an alarm for 7:30" | `AlarmClock.ACTION_SET_ALARM` → system Clock alarm |
+| `set_reminder` | "Remind me in 20 minutes to check the oven" | In-app `AlarmManager` (exact, Doze-safe) → high-priority notification |
+| `cancel_reminders` | "Cancel all my reminders" | Clears pending in-app reminders |
+| `open_app` | "Open Spotify" | Launches the matching launcher activity |
+| `web_search` | "Search for the weather tomorrow" | `ACTION_WEB_SEARCH`, falls back to DuckDuckGo in the browser |
+| `call` | "Call 555-1234" / "Call Mom" | Opens the dialer (`ACTION_DIAL`). Contact names need Contacts permission |
+| `flashlight` | "Turn on the flashlight" | `CameraManager.setTorchMode` |
+
+Other abilities come from Hermes itself (questions, research, calendar/email tools, notes, cron, …) — anything
+the agent can do, it can answer aloud.
+
+Text input is always available too ("Type instead…"), and an automation hook lets you submit a prompt
+directly:
+
+```bash
+adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for 5 minutes"
+```
+
+## Requirements
+
+- A reachable **Hermes Agent** gateway (v1.0.x) with the **Webapp** listener enabled, and the Webapp
+  **username/password** (basic auth). Check on the Hermes host:
+  ```bash
+  hermes webapp --status        # e.g. "Serving at http://127.0.0.1:30629"
+  ```
+  The app uses these gateway endpoints (verified against Hermes Agent v1.0.8):
+  `POST /auth/password-login` · `POST /api/auth/ws-ticket` · `WS /api/ws` (JSON-RPC) ·
+  `POST /api/audio/transcribe` · `POST /api/audio/speak` · `GET /api/audio/voice-config`.
+- A way for the phone to reach that listener. It binds loopback by default, so pick one:
+  - **Tailscale Serve (recommended)**: put the phone and the Hermes host on the same tailnet and run
+    `tailscale serve --bg <webapp-port>` on the Hermes host (or a container that can see it). The app then uses
+    `https://<machine>.<tailnet>.ts.net` — real TLS, private to your tailnet. Never use `tailscale funnel`
+    (public) for this.
+  - **Cloudflare Tunnel** to the Webapp port (gives an `https://…` URL without a VPN app).
+  - **LAN only** (not recommended away from home): make the Webapp reachable on your LAN, e.g.
+    `hermes config set webapp.host 0.0.0.0` (and optionally `hermes config set webapp.port 9120`) then restart
+    the gateway; use `http://<hermes-host-ip>:<port>`. The app allows cleartext HTTP, but your password travels
+    unencrypted — Settings warns about this.
+- Android 9+ (GrapheneOS on a Pixel is the target).
+
+## Install on GrapheneOS
+
+1. Build or take the signed APK: `dist/hermes-voice-0.1.0.apk` (or run `./gradlew :app:assembleRelease`).
+2. Install it — either
+   ```bash
+   adb install -r dist/hermes-voice-0.1.0.apk
+   ```
+   or copy the APK to the phone and open it (GrapheneOS lets you install sideloaded APKs from Files).
+3. Make it the default assistant: **Settings → Apps → Default apps → Digital assistant app → Hermes Voice**.
+   (The long-press-home / assistant gesture and the power-button assistant shortcut will now open it.)
+4. Grant permissions when asked: **Microphone** (voice input), **Notifications** (reminders), **Contacts**
+   (optional, for "call <name>").
+5. Open **Hermes Voice** (or the assistant gesture) → gear icon → enter **Server URL**
+   (`https://<machine>.<tailnet>.ts.net` or `http://<ip>:<port>`), **Username** and **Password** →
+   **Save & test** → expect **Connected ✓**.
+
+## Usage
+
+Trigger the assistant (long-press home / assistant gesture). It starts listening; speak, then pause — the
+reply appears and is read aloud (if "Speak replies" is on), and requested phone actions run and show as chips.
+Tap the mic to stop recording early, type instead, or tap the refresh icon for a new conversation. The card
+closes automatically 6 s after a spoken exchange.
+
+Examples: *"Set a timer for 10 minutes"*, *"Set an alarm for 6:45 am"*, *"Remind me in an hour to call the
+dentist"*, *"Open Spotify"*, *"Search for a recipe for lentil soup"*, *"Turn off the flashlight"*.
+
+## Security & privacy
+
+- No Google Play Services, no Firebase, no telemetry, no analytics. No INTERNET traffic except to your Hermes URL.
+- Credentials live in the app's private `SharedPreferences` (sandboxed by Android); the session cookie, saved
+  conversation id and pending reminders live there too. `android:allowBackup="false"`.
+- Prefer `https://` (Tailscale Serve / Cloudflare Tunnel). `http://` is allowed for LAN use and the Settings
+  screen warns when the URL is unencrypted and not obviously private.
+- The model's `hermes-device` actions are validated and bounded (at most 5 actions per reply, duplicates
+  dropped, numeric ranges clamped, unknown types ignored). `call` only opens the dialer — it never places a
+  call; timers/alarms use the system Clock via standard intents.
+- Because `ACTION_ASSIST` is exported so the system can launch it, any app on the phone could start the
+  activity explicitly; with "Listen automatically" on, that would begin a recording. Keep the mic permission
+  grant deliberate and turn off "Listen automatically" if this matters to you.
+
+## Development
+
+```bash
+export JAVA_HOME=/path/to/jdk-17
+export PATH="$JAVA_HOME/bin:$PATH"
+./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+```
+
+- Kotlin + Jetpack Compose, minSdk 28, target/compileSdk 35. Dependencies: Compose (BOM), OkHttp, coroutines;
+  JSON via `org.json` on device and a tiny pure-Kotlin parser for the device-action blocks (so the parser is
+  unit-testable on the JVM).
+- `docs/SPEC.md` — full wire-protocol and behaviour spec (verified live against Hermes Agent 1.0.8).
+  `docs/SPEC-fixes.md` — the code-review fix pass.
+- Source layout (`app/src/main/java/com/hermesvoice/`): `MainActivity` (assist overlay UI), `VoiceViewModel`
+  (state machine), `SettingsActivity`, `HermesClient` (HTTP + WebSocket JSON-RPC), `VoiceRecorder` /
+  `VoiceEndpointer` / `PcmFrameAssembler` / `WavEncoder` (audio), `Prompts`, `DeviceActionParser`,
+  `DeviceActions`, `Reminders` (+ `ReminderReceiver`, `BootReceiver`), `SettingsStore`.
+- Tests: 35 JVM unit tests covering the action parser (blocks, cap/dedupe, malformed/deep JSON, CRLF, unclosed
+  fences), WAV header, VAD end-pointing (incl. scattered noise), PCM frame assembly for short reads, cookie
+  capture, URL normalisation/http warning, prompt contents.
+- Release signing: configure your own release keystore in `keystore.properties` (gitignored — never commit the keystore or passwords). Keep it safe — losing it means future updates cannot install over yours.
+- Emulator notes (for headless CI-like testing): use an AOSP `default;x86_64` image. Without KVM, run
+  `ANDROID_I_WANT_MY_TCG=yes emulator -avd hv_phone -accel off -gpu swiftshader_indirect -no-window -no-audio`;
+  it is slow (minutes to boot) and the virtual network may not come up — `adb reverse tcp:30629 tcp:30629` plus
+  `http://127.0.0.1:30629` works as the base URL in that case. `adb root` +
+  `cmd role add-role-holder android.app.role.ASSISTANT com.hermesvoice` reproduces the default-assistant role.
+
+## Limitations / ideas
+
+- No wake word and no on-device STT: the gateway must be reachable for each turn (reminder *delivery* is
+  local and works offline once set).
+- Device actions depend on the agent emitting the `hermes-device` block; occasionally a model may phrase a
+  confirmation without emitting it (the reply still appears).
+- Reminders are stored in the app (not synced to a calendar); they survive reboot via `BootReceiver`.
+- Voice output is one clip per reply (not sentence-streamed); there is no barge-in while speaking.
+- Opening an app or the dialer moves the phone away from the assistant card; press Back to return to it.
