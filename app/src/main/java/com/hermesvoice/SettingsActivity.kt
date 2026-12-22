@@ -1,6 +1,7 @@
 package com.hermesvoice
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -28,8 +29,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -56,16 +55,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class SettingsActivity : ComponentActivity() {
+    @Volatile
+    private var activeCallbackServer: CallbackServer? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val settingsStore = SettingsStore(applicationContext)
+        settingsStore.clearLegacyAuthKeys()
         val hermesClient = HermesClient(settingsStore)
 
         setContent {
@@ -92,6 +96,10 @@ class SettingsActivity : ComponentActivity() {
                 SettingsScreen(
                     settingsStore = settingsStore,
                     hermesClient = hermesClient,
+                    onRegisterServer = { server -> activeCallbackServer = server },
+                    onOpenBrowser = { url ->
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    },
                     onClose = { finish() },
                     onOpenAppPermissions = {
                         val uri = Uri.fromParts("package", packageName, null)
@@ -101,28 +109,52 @@ class SettingsActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onDestroy() {
+        activeCallbackServer?.close()
+        activeCallbackServer = null
+        super.onDestroy()
+    }
 }
+
+private val ConnectedGreen = Color(0xFF7BE09C)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(
     settingsStore: SettingsStore,
     hermesClient: HermesClient,
+    onRegisterServer: (CallbackServer?) -> Unit,
+    onOpenBrowser: (String) -> Unit,
     onClose: () -> Unit,
     onOpenAppPermissions: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
 
     var serverUrl by remember { mutableStateOf(settingsStore.baseUrl) }
-    var username by remember { mutableStateOf(settingsStore.username) }
-    var password by remember { mutableStateOf(settingsStore.password) }
-    var passwordVisible by remember { mutableStateOf(false) }
     var speakReplies by remember { mutableStateOf(settingsStore.speakReplies) }
     var autoListen by remember { mutableStateOf(settingsStore.autoListen) }
 
+    var isConnected by remember { mutableStateOf(settingsStore.hasAuth) }
+    var accountLabel by remember { mutableStateOf(settingsStore.accountLabel) }
+
+    var connecting by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var isSuccess by remember { mutableStateOf(false) }
+    var isNeutralStatus by remember { mutableStateOf(false) }
+
+    val busy = connecting || testing
+
+    fun syncConnectionState() {
+        isConnected = settingsStore.hasAuth
+        accountLabel = settingsStore.accountLabel
+    }
+
+    fun formattedConnectedText(): String {
+        val label = accountLabel.trim()
+        return if (label.isNotBlank()) "Connected as $label" else "Connected"
+    }
 
     fun persistSettings(requireValidUrl: Boolean): Boolean {
         val rawUrl = serverUrl.trim()
@@ -133,26 +165,22 @@ private fun SettingsScreen(
                 ServerUrl.normalizeBaseUrl(rawUrl)
             } catch (e: IllegalArgumentException) {
                 isSuccess = false
+                isNeutralStatus = false
                 statusMessage = e.message ?: "Invalid server URL"
                 return false
             }
         }
 
         val urlChanged = settingsStore.baseUrl != normalized
-        val userChanged = settingsStore.username != username.trim()
-        if (urlChanged || userChanged) {
-            settingsStore.clearCookies()
-        }
         if (urlChanged) {
-            settingsStore.clearSession()
+            settingsStore.clearAuth()
         }
 
         settingsStore.baseUrl = normalized
-        settingsStore.username = username.trim()
-        settingsStore.password = password
         settingsStore.speakReplies = speakReplies
         settingsStore.autoListen = autoListen
         serverUrl = normalized
+        syncConnectionState()
         return true
     }
 
@@ -196,7 +224,7 @@ private fun SettingsScreen(
                 supportingText = {
                     if (showHttpWarning) {
                         Text(
-                            text = "Unencrypted http:// — your password is sent in clear text. Use https:// (e.g. Tailscale Serve) unless this is a private LAN.",
+                            text = "Unencrypted http:// — your sign-in token is sent in clear text. Use https:// (e.g. Tailscale Serve) unless this is a private LAN.",
                             color = Color(0xFFFFB74D),
                         )
                     } else {
@@ -204,43 +232,210 @@ private fun SettingsScreen(
                     }
                 },
                 singleLine = true,
+                enabled = !busy,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            OutlinedTextField(
-                value = username,
-                onValueChange = { username = it },
-                label = { Text("Username") },
-                singleLine = true,
+            // Connection section
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-            )
-
-            OutlinedTextField(
-                value = password,
-                onValueChange = { password = it },
-                label = { Text("Password") },
-                singleLine = true,
-                visualTransformation = if (passwordVisible) {
-                    VisualTransformation.None
-                } else {
-                    PasswordVisualTransformation()
-                },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                trailingIcon = {
-                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                        Icon(
-                            imageVector = if (passwordVisible) {
-                                Icons.Rounded.VisibilityOff
-                            } else {
-                                Icons.Rounded.Visibility
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    if (isConnected) {
+                        Text(
+                            text = formattedConnectedText(),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = ConnectedGreen,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = {
+                                settingsStore.clearAuth()
+                                syncConnectionState()
+                                isSuccess = false
+                                isNeutralStatus = true
+                                statusMessage = "Not connected"
                             },
-                            contentDescription = if (passwordVisible) "Hide password" else "Show password",
+                            enabled = !busy,
+                        ) {
+                            Text("Disconnect")
+                        }
+                    } else {
+                        Text(
+                            text = "Not connected",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
+                }
+
+                Button(
+                    onClick = {
+                        if (!persistSettings(requireValidUrl = true)) return@Button
+                        val baseUrl = settingsStore.baseUrl
+                        connecting = true
+                        isSuccess = false
+                        isNeutralStatus = true
+                        statusMessage = "Waiting for sign-in in your browser…"
+
+                        scope.launch {
+                            val server = CallbackServer()
+                            onRegisterServer(server)
+                            try {
+                                val port = withContext(Dispatchers.IO) { server.start() }
+                                // Keep PKCE verifier and state in memory only; never persist them.
+                                val verifier = Pkce.newVerifier()
+                                val challenge = Pkce.challengeS256(verifier)
+                                val state = Pkce.newState()
+                                val redirectUri = NativeAuthUrls.buildRedirectUri(port)
+                                val authorizeUrl = NativeAuthUrls.buildAuthorizeUrl(
+                                    baseUrl = baseUrl,
+                                    redirectUri = redirectUri,
+                                    codeChallenge = challenge,
+                                    state = state,
+                                )
+
+                                try {
+                                    onOpenBrowser(authorizeUrl)
+                                } catch (_: ActivityNotFoundException) {
+                                    isSuccess = false
+                                    isNeutralStatus = false
+                                    statusMessage = "No browser app found to open sign-in"
+                                    return@launch
+                                }
+
+                                val callback = server.awaitCallback()
+                                if (!callback.error.isNullOrBlank()) {
+                                    val detail = if (!callback.errorDescription.isNullOrBlank()) {
+                                        "${callback.error}: ${callback.errorDescription}"
+                                    } else {
+                                        callback.error
+                                    }
+                                    isSuccess = false
+                                    isNeutralStatus = false
+                                    statusMessage = "Sign-in failed: $detail"
+                                    return@launch
+                                }
+                                if (callback.state != state) {
+                                    isSuccess = false
+                                    isNeutralStatus = false
+                                    statusMessage = "Sign-in failed (state mismatch)"
+                                    return@launch
+                                }
+                                val code = callback.code
+                                if (code.isNullOrBlank()) {
+                                    isSuccess = false
+                                    isNeutralStatus = false
+                                    statusMessage = "Sign-in failed (missing authorization code)"
+                                    return@launch
+                                }
+
+                                isNeutralStatus = true
+                                statusMessage = "Signing in…"
+                                hermesClient.exchangeNativeCode(code, verifier)
+                                syncConnectionState()
+                                isSuccess = true
+                                isNeutralStatus = false
+                                statusMessage = formattedConnectedText()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: AuthTimeoutException) {
+                                isSuccess = false
+                                isNeutralStatus = false
+                                statusMessage = e.message ?: AuthTimeoutException.DEFAULT_MESSAGE
+                            } catch (e: HermesException) {
+                                isSuccess = false
+                                isNeutralStatus = false
+                                statusMessage = e.message ?: "Sign-in failed"
+                            } catch (e: Exception) {
+                                isSuccess = false
+                                isNeutralStatus = false
+                                statusMessage = e.message ?: "Sign-in failed"
+                            } finally {
+                                server.close()
+                                onRegisterServer(null)
+                                connecting = false
+                            }
+                        }
+                    },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (connecting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text(if (isConnected) "Reconnect" else "Connect")
+                }
+
+                if (isConnected) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(
+                            onClick = {
+                                if (!persistSettings(requireValidUrl = true)) return@TextButton
+                                if (!settingsStore.hasAuth) return@TextButton
+                                testing = true
+                                isSuccess = false
+                                isNeutralStatus = true
+                                statusMessage = "Testing connection…"
+                                scope.launch {
+                                    try {
+                                        hermesClient.testConnection()
+                                        syncConnectionState()
+                                        isSuccess = true
+                                        isNeutralStatus = false
+                                        statusMessage = formattedConnectedText()
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        syncConnectionState()
+                                        isSuccess = false
+                                        isNeutralStatus = false
+                                        statusMessage = e.message ?: "Connection failed"
+                                    } finally {
+                                        testing = false
+                                    }
+                                }
+                            },
+                            enabled = !busy,
+                        ) {
+                            if (testing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
+                            Text("Test connection")
+                        }
+                    }
+                }
+            }
+
+            if (statusMessage != null) {
+                Text(
+                    text = statusMessage!!,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = when {
+                        isSuccess -> ConnectedGreen
+                        isNeutralStatus -> MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> MaterialTheme.colorScheme.error
+                    },
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -288,48 +483,7 @@ private fun SettingsScreen(
                 )
             }
 
-            if (statusMessage != null) {
-                Text(
-                    text = statusMessage!!,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (isSuccess) Color(0xFF7BE09C) else MaterialTheme.colorScheme.error,
-                )
-            }
-
             Spacer(modifier = Modifier.height(4.dp))
-
-            Button(
-                onClick = {
-                    if (!persistSettings(requireValidUrl = true)) return@Button
-                    testing = true
-                    statusMessage = "Testing connection…"
-                    isSuccess = false
-                    scope.launch {
-                        try {
-                            hermesClient.testConnection()
-                            isSuccess = true
-                            statusMessage = "Connected ✓"
-                        } catch (e: Exception) {
-                            isSuccess = false
-                            statusMessage = e.message ?: "Connection failed"
-                        } finally {
-                            testing = false
-                        }
-                    }
-                },
-                enabled = !testing,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                if (testing) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                }
-                Text("Save & test")
-            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -341,7 +495,7 @@ private fun SettingsScreen(
                             onClose()
                         }
                     },
-                    enabled = !testing,
+                    enabled = !busy,
                     modifier = Modifier.weight(1f),
                 ) {
                     Text("Save")
@@ -351,9 +505,10 @@ private fun SettingsScreen(
                     onClick = {
                         settingsStore.clearSession()
                         isSuccess = true
+                        isNeutralStatus = false
                         statusMessage = "Started a new conversation"
                     },
-                    enabled = !testing,
+                    enabled = !busy,
                     modifier = Modifier.weight(1f),
                 ) {
                     Text("New conversation")

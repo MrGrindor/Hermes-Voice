@@ -153,16 +153,34 @@ class SettingsStore(context: Context) {
             prefs.edit().putString(KEY_BASE_URL, cleaned).apply()
         }
 
-    var username: String
-        get() = prefs.getString(KEY_USERNAME, "") ?: ""
+    var accessToken: String
+        get() = prefs.getString(KEY_ACCESS_TOKEN, "") ?: ""
         set(value) {
-            prefs.edit().putString(KEY_USERNAME, value).apply()
+            prefs.edit().putString(KEY_ACCESS_TOKEN, value).apply()
         }
 
-    var password: String
-        get() = prefs.getString(KEY_PASSWORD, "") ?: ""
+    var refreshToken: String
+        get() = prefs.getString(KEY_REFRESH_TOKEN, "") ?: ""
         set(value) {
-            prefs.edit().putString(KEY_PASSWORD, value).apply()
+            prefs.edit().putString(KEY_REFRESH_TOKEN, value).apply()
+        }
+
+    var tokenProvider: String
+        get() = prefs.getString(KEY_TOKEN_PROVIDER, "") ?: ""
+        set(value) {
+            prefs.edit().putString(KEY_TOKEN_PROVIDER, value).apply()
+        }
+
+    var tokenExpiresAt: Long
+        get() = prefs.getLong(KEY_TOKEN_EXPIRES_AT, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_TOKEN_EXPIRES_AT, value).apply()
+        }
+
+    var accountLabel: String
+        get() = prefs.getString(KEY_ACCOUNT_LABEL, "") ?: ""
+        set(value) {
+            prefs.edit().putString(KEY_ACCOUNT_LABEL, value).apply()
         }
 
     var speakReplies: Boolean
@@ -175,12 +193,6 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_LISTEN, true)
         set(value) {
             prefs.edit().putBoolean(KEY_AUTO_LISTEN, value).apply()
-        }
-
-    var cookies: String
-        get() = prefs.getString(KEY_COOKIES, "") ?: ""
-        set(value) {
-            prefs.edit().putString(KEY_COOKIES, value).apply()
         }
 
     var sessionId: String
@@ -201,15 +213,41 @@ class SettingsStore(context: Context) {
             prefs.edit().putBoolean(KEY_ASKED_NOTIFICATIONS, value).apply()
         }
 
+    val hasAuth: Boolean
+        get() = accessToken.isNotBlank() || refreshToken.isNotBlank()
+
     val isConfigured: Boolean
-        get() = baseUrl.isNotBlank()
+        get() = baseUrl.isNotBlank() && hasAuth
 
     fun clearSession() {
         sessionId = ""
     }
 
-    fun clearCookies() {
-        cookies = ""
+    fun clearAuth() {
+        prefs.edit()
+            .remove(KEY_ACCESS_TOKEN)
+            .remove(KEY_REFRESH_TOKEN)
+            .remove(KEY_TOKEN_PROVIDER)
+            .remove(KEY_TOKEN_EXPIRES_AT)
+            .remove(KEY_ACCOUNT_LABEL)
+            .remove(KEY_LEGACY_USERNAME)
+            .remove(KEY_LEGACY_PASSWORD)
+            .remove(KEY_LEGACY_COOKIES)
+            .apply()
+        clearSession()
+    }
+
+    fun clearLegacyAuthKeys() {
+        if (prefs.contains(KEY_LEGACY_USERNAME) ||
+            prefs.contains(KEY_LEGACY_PASSWORD) ||
+            prefs.contains(KEY_LEGACY_COOKIES)
+        ) {
+            prefs.edit()
+                .remove(KEY_LEGACY_USERNAME)
+                .remove(KEY_LEGACY_PASSWORD)
+                .remove(KEY_LEGACY_COOKIES)
+                .apply()
+        }
     }
 
     fun normalizedBaseUrl(): String = ServerUrl.normalizeBaseUrl(baseUrl)
@@ -219,13 +257,18 @@ class SettingsStore(context: Context) {
     companion object {
         const val PREFS_NAME = "hermes_voice"
         const val KEY_BASE_URL = "base_url"
-        const val KEY_USERNAME = "username"
-        const val KEY_PASSWORD = "password"
+        const val KEY_ACCESS_TOKEN = "access_token"
+        const val KEY_REFRESH_TOKEN = "refresh_token"
+        const val KEY_TOKEN_PROVIDER = "token_provider"
+        const val KEY_TOKEN_EXPIRES_AT = "token_expires_at"
+        const val KEY_ACCOUNT_LABEL = "account_label"
         const val KEY_SPEAK_REPLIES = "speak_replies"
         const val KEY_AUTO_LISTEN = "auto_listen"
-        const val KEY_COOKIES = "cookies"
         const val KEY_SESSION_ID = "session_id"
         const val KEY_REMINDERS = "reminders"
         private const val KEY_ASKED_NOTIFICATIONS = "asked_notifications"
+        private const val KEY_LEGACY_USERNAME = "username"
+        private const val KEY_LEGACY_PASSWORD = "password"
+        private const val KEY_LEGACY_COOKIES = "cookies"
     }
 }

@@ -5,6 +5,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
@@ -22,17 +24,27 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
-class HermesException(message: String, cause: Throwable? = null) : Exception(message, cause)
+open class HermesException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 data class TtsAudio(
     val bytes: ByteArray,
     val extension: String,
 )
 
+data class TokenPayload(
+    val accessToken: String,
+    val refreshToken: String,
+    val tokenType: String,
+    val expiresAt: Long,
+    val provider: String,
+    val userId: String,
+)
+
 class HermesClient(
     private val settings: SettingsStore,
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val refreshMutex = Mutex()
 
     private val baseHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -54,54 +66,53 @@ class HermesClient(
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
-    suspend fun login() = withContext(Dispatchers.IO) {
-        val base = settings.normalizedBaseUrl()
-        val bodyJson = JSONObject()
-            .put("provider", "basic")
-            .put("username", settings.username)
-            .put("password", settings.password)
-            .put("next", "")
+    suspend fun exchangeNativeCode(code: String, codeVerifier: String): TokenPayload =
+        withContext(Dispatchers.IO) {
+            val base = settings.normalizedBaseUrl()
+            val bodyJson = JSONObject()
+                .put("code", code)
+                .put("code_verifier", codeVerifier)
 
-        val request = Request.Builder()
-            .url("$base/auth/password-login")
-            .post(bodyJson.toString().toRequestBody(jsonMediaType))
-            .header("Accept", "application/json")
-            .build()
+            val request = Request.Builder()
+                .url("$base/auth/native/token")
+                .post(bodyJson.toString().toRequestBody(jsonMediaType))
+                .header("Accept", "application/json")
+                .build()
 
-        val response = try {
-            baseHttpClient.newCall(request).execute()
-        } catch (e: IOException) {
-            throw HermesException("Could not reach server: ${e.message ?: "network error"}", e)
+            val response = executeRaw(baseHttpClient, request)
+            if (!response.isSuccessful) {
+                throw HermesException(extractError(response.code, response.body, "Sign-in failed"))
+            }
+            val json = parseJsonOrNull(response.body)
+                ?: throw HermesException("Invalid response from token exchange")
+            val payload = parseTokenPayload(json)
+            storeTokens(json)
+            fetchAccountLabel()
+            payload
         }
-        response.use { resp ->
-            val responseBody = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw HermesException(extractError(resp.code, responseBody, "Login failed"))
-            }
-            val parsed = parseJsonOrNull(responseBody)
-            if (parsed != null && parsed.has("ok") && !parsed.optBoolean("ok", true)) {
-                throw HermesException(extractError(resp.code, responseBody, "Login failed"))
-            }
-            val cookieHeader = extractCookieHeader(resp.headers("Set-Cookie"))
-            if (cookieHeader.isNotEmpty()) {
-                settings.cookies = cookieHeader
-            }
+
+    suspend fun refreshAuth(): Boolean = withContext(Dispatchers.IO) {
+        refreshMutex.withLock {
+            performRefreshLocked()
         }
     }
 
+    fun connectionSummary(): String =
+        settings.accountLabel.trim().ifBlank { "Connected" }
+
     suspend fun fetchWsTicket(): String = withContext(Dispatchers.IO) {
         val base = settings.normalizedBaseUrl()
-        val body = executeAuthenticated(baseHttpClient) { cookie ->
+        val body = executeAuthenticated(baseHttpClient) { token ->
             Request.Builder()
                 .url("$base/api/auth/ws-ticket")
                 .post("{}".toRequestBody(jsonMediaType))
                 .header("Accept", "application/json")
-                .apply { if (cookie.isNotEmpty()) header("Cookie", cookie) }
+                .header("Authorization", "Bearer $token")
                 .build()
         }
         val json = parseJsonOrNull(body)
             ?: throw HermesException("Invalid response from ws-ticket")
-        val ticket = json.optString("ticket", "").trim()
+        val ticket = json.optNonNullString("ticket")
         if (ticket.isEmpty()) {
             throw HermesException("Missing WebSocket ticket")
         }
@@ -110,12 +121,12 @@ class HermesClient(
 
     suspend fun checkVoiceConfig(): JSONObject = withContext(Dispatchers.IO) {
         val base = settings.normalizedBaseUrl()
-        val body = executeAuthenticated(baseHttpClient) { cookie ->
+        val body = executeAuthenticated(baseHttpClient) { token ->
             Request.Builder()
                 .url("$base/api/audio/voice-config")
                 .get()
                 .header("Accept", "application/json")
-                .apply { if (cookie.isNotEmpty()) header("Cookie", cookie) }
+                .header("Authorization", "Bearer $token")
                 .build()
         }
         val json = parseJsonOrNull(body)
@@ -126,10 +137,12 @@ class HermesClient(
         json
     }
 
-    suspend fun testConnection() {
-        login()
-        fetchWsTicket()
+    suspend fun testConnection(): String {
         checkVoiceConfig()
+        if (settings.accountLabel.isBlank()) {
+            fetchAccountLabel()
+        }
+        return connectionSummary()
     }
 
     suspend fun transcribe(wavBytes: ByteArray): String = withContext(Dispatchers.IO) {
@@ -140,12 +153,12 @@ class HermesClient(
             .put("mime_type", "audio/wav")
             .toString()
 
-        val body = executeAuthenticated(audioHttpClient) { cookie ->
+        val body = executeAuthenticated(audioHttpClient) { token ->
             Request.Builder()
                 .url("$base/api/audio/transcribe")
                 .post(payload.toRequestBody(jsonMediaType))
                 .header("Accept", "application/json")
-                .apply { if (cookie.isNotEmpty()) header("Cookie", cookie) }
+                .header("Authorization", "Bearer $token")
                 .build()
         }
         val json = parseJsonOrNull(body)
@@ -153,19 +166,19 @@ class HermesClient(
         if (json.has("ok") && !json.optBoolean("ok", true)) {
             throw HermesException(extractError(200, body, "Transcription failed"))
         }
-        json.optString("transcript", "").trim()
+        json.optNonNullString("transcript")
     }
 
     suspend fun speak(text: String): TtsAudio = withContext(Dispatchers.IO) {
         val base = settings.normalizedBaseUrl()
         val payload = JSONObject().put("text", text).toString()
 
-        val body = executeAuthenticated(audioHttpClient) { cookie ->
+        val body = executeAuthenticated(audioHttpClient) { token ->
             Request.Builder()
                 .url("$base/api/audio/speak")
                 .post(payload.toRequestBody(jsonMediaType))
                 .header("Accept", "application/json")
-                .apply { if (cookie.isNotEmpty()) header("Cookie", cookie) }
+                .header("Authorization", "Bearer $token")
                 .build()
         }
         val json = parseJsonOrNull(body)
@@ -173,7 +186,7 @@ class HermesClient(
         if (json.has("ok") && !json.optBoolean("ok", true)) {
             throw HermesException(extractError(200, body, "Speech synthesis failed"))
         }
-        val dataUrl = json.optString("data_url", "")
+        val dataUrl = json.optNonNullString("data_url")
         decodeDataUrl(dataUrl)
     }
 
@@ -404,17 +417,156 @@ class HermesClient(
         }
     }
 
+    private fun storeTokens(json: JSONObject) {
+        val accessToken = json.optNonNullString("access_token")
+        if (accessToken.isNotBlank()) {
+            settings.accessToken = accessToken
+        }
+        val refreshToken = json.optNonNullString("refresh_token")
+        if (refreshToken.isNotBlank()) {
+            settings.refreshToken = refreshToken
+        }
+        val provider = json.optNonNullString("provider")
+        if (provider.isNotBlank()) {
+            settings.tokenProvider = provider
+        }
+        settings.tokenExpiresAt = if (json.has("expires_at") && !json.isNull("expires_at")) {
+            json.optLong("expires_at", 0L)
+        } else {
+            0L
+        }
+    }
+
+    private suspend fun fetchAccountLabel() = withContext(Dispatchers.IO) {
+        val token = settings.accessToken.trim()
+        if (token.isEmpty()) return@withContext
+        try {
+            val base = settings.normalizedBaseUrl()
+            val request = Request.Builder()
+                .url("$base/api/auth/me")
+                .get()
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer $token")
+                .build()
+            val response = executeRaw(baseHttpClient, request)
+            if (!response.isSuccessful) return@withContext
+            val json = parseJsonOrNull(response.body) ?: return@withContext
+            val primary = json.optNonNullString("email")
+                .ifBlank { json.optNonNullString("display_name") }
+                .ifBlank { json.optNonNullString("user_id") }
+            val provider = json.optNonNullString("provider")
+                .ifBlank { settings.tokenProvider.trim() }
+            val label = when {
+                primary.isNotBlank() && provider.isNotBlank() -> "$primary · $provider"
+                primary.isNotBlank() -> primary
+                else -> ""
+            }
+            if (label.isNotBlank()) {
+                settings.accountLabel = label
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Keep previous account label if /api/auth/me fails.
+        }
+    }
+
+    private fun isTokenExpiringOrMissing(): Boolean {
+        if (settings.accessToken.isBlank()) return true
+        val expiresAt = settings.tokenExpiresAt
+        if (expiresAt <= 0L) return false
+        val nowSec = System.currentTimeMillis() / 1000L
+        return expiresAt <= nowSec + EXPIRY_LEEWAY_SECONDS
+    }
+
+    private suspend fun ensureFreshAccessToken(): String {
+        if (!isTokenExpiringOrMissing()) {
+            return settings.accessToken
+        }
+        val ok = refreshMutex.withLock {
+            if (!isTokenExpiringOrMissing()) {
+                true
+            } else {
+                performRefreshLocked()
+            }
+        }
+        val token = settings.accessToken
+        if (!ok || token.isBlank()) {
+            settings.clearAuth()
+            throw HermesException(SESSION_EXPIRED_MESSAGE)
+        }
+        return token
+    }
+
+    private suspend fun refreshAuthAfter401(failedAccessToken: String): Boolean =
+        refreshMutex.withLock {
+            // Single-flight: if another coroutine already rotated the token, reuse it instead of
+            // sending a second refresh with a rotating refresh token.
+            val current = settings.accessToken
+            if (current.isNotBlank() && current != failedAccessToken) {
+                true
+            } else {
+                performRefreshLocked()
+            }
+        }
+
+    private fun performRefreshLocked(): Boolean {
+        val refreshToken = settings.refreshToken.trim()
+        if (refreshToken.isEmpty()) {
+            return false
+        }
+        val base = settings.normalizedBaseUrl()
+        val bodyJson = JSONObject()
+            .put("refresh_token", refreshToken)
+            .put("provider", settings.tokenProvider)
+
+        val request = Request.Builder()
+            .url("$base/auth/native/refresh")
+            .post(bodyJson.toString().toRequestBody(jsonMediaType))
+            .header("Accept", "application/json")
+            .build()
+
+        val response = executeRaw(baseHttpClient, request)
+        return when {
+            response.isSuccessful -> {
+                val json = parseJsonOrNull(response.body)
+                    ?: throw HermesException("Invalid response from token refresh")
+                if (json.optNonNullString("access_token").isEmpty()) {
+                    throw HermesException("Server returned no access token on refresh")
+                }
+                storeTokens(json)
+                true
+            }
+            response.code == 400 || response.code == 401 -> {
+                settings.clearAuth()
+                false
+            }
+            else -> {
+                throw HermesException(
+                    "Could not reach server: ${extractError(response.code, response.body, "HTTP ${response.code}")}"
+                )
+            }
+        }
+    }
+
     private suspend fun executeAuthenticated(
         client: OkHttpClient,
-        buildRequest: (cookie: String) -> Request,
+        buildRequest: (accessToken: String) -> Request,
     ): String {
-        if (settings.cookies.isBlank() && (settings.username.isNotBlank() || settings.password.isNotBlank())) {
-            login()
-        }
-        val firstAttempt = executeRaw(client, buildRequest(settings.cookies))
+        val token = ensureFreshAccessToken()
+        val firstAttempt = executeRaw(client, buildRequest(token))
         if (firstAttempt.code == 401) {
-            login()
-            val retry = executeRaw(client, buildRequest(settings.cookies))
+            val refreshed = refreshAuthAfter401(token)
+            val newToken = settings.accessToken
+            if (!refreshed || newToken.isBlank()) {
+                settings.clearAuth()
+                throw HermesException(SESSION_EXPIRED_MESSAGE)
+            }
+            val retry = executeRaw(client, buildRequest(newToken))
+            if (retry.code == 401) {
+                settings.clearAuth()
+                throw HermesException(SESSION_EXPIRED_MESSAGE)
+            }
             if (!retry.isSuccessful) {
                 throw HermesException(extractError(retry.code, retry.body, "Request failed"))
             }
@@ -446,12 +598,36 @@ class HermesClient(
         }
     }
 
+    private fun parseTokenPayload(json: JSONObject): TokenPayload {
+        val accessToken = json.optNonNullString("access_token")
+        if (accessToken.isEmpty()) {
+            throw HermesException("Server returned no access token")
+        }
+        return TokenPayload(
+            accessToken = accessToken,
+            refreshToken = json.optNonNullString("refresh_token"),
+            tokenType = json.optNonNullString("token_type").ifEmpty { "Bearer" },
+            expiresAt = if (json.has("expires_at") && !json.isNull("expires_at")) {
+                json.optLong("expires_at", 0L)
+            } else {
+                0L
+            },
+            provider = json.optNonNullString("provider"),
+            userId = json.optNonNullString("user_id"),
+        )
+    }
+
+    private fun JSONObject.optNonNullString(key: String): String {
+        if (!has(key) || isNull(key)) return ""
+        return optString(key, "").trim()
+    }
+
     private fun hasRpcError(frame: JSONObject): Boolean =
         frame.has("error") && !frame.isNull("error")
 
     private fun extractRpcError(frame: JSONObject, fallback: String): String {
         val err = frame.optJSONObject("error") ?: return fallback
-        val msg = err.optString("message", "").trim()
+        val msg = err.optNonNullString("message")
         val code = err.optInt("code", 0)
         return when {
             msg.isNotEmpty() -> msg
@@ -462,9 +638,9 @@ class HermesClient(
 
     private fun extractError(code: Int, body: String, fallback: String): String {
         val json = parseJsonOrNull(body)
-        val detail = json?.optString("detail", "")?.trim().orEmpty()
-            .ifEmpty { json?.optString("error", "")?.trim().orEmpty() }
-            .ifEmpty { json?.optString("message", "")?.trim().orEmpty() }
+        val detail = json?.optNonNullString("detail").orEmpty()
+            .ifEmpty { json?.optNonNullString("error").orEmpty() }
+            .ifEmpty { json?.optNonNullString("message").orEmpty() }
         return when {
             detail.isNotEmpty() -> detail
             code == 429 -> "Rate limited (429)"
@@ -485,38 +661,8 @@ class HermesClient(
     private fun uuid4Hex(): String = UUID.randomUUID().toString().replace("-", "")
 
     companion object {
-        /**
-         * Captures raw `name=value` (before the first `;`, preserving quotes) from every
-         * `Set-Cookie` header and joins them with `"; "`.
-         */
-        fun extractCookieHeader(setCookieHeaders: List<String>): String {
-            val byName = LinkedHashMap<String, String>()
-            for (raw in setCookieHeaders) {
-                val parts = raw.split(';')
-                val pair = parts.firstOrNull()?.trim().orEmpty()
-                val eq = pair.indexOf('=')
-                if (eq <= 0) continue
-                val name = pair.substring(0, eq).trim()
-                val value = pair.substring(eq + 1).trim()
-                if (name.isEmpty() || value.isEmpty()) continue
-
-                val isExpired = parts.drop(1).any { attr ->
-                    val attrEq = attr.indexOf('=')
-                    if (attrEq <= 0) {
-                        false
-                    } else {
-                        val attrName = attr.substring(0, attrEq).trim()
-                        val attrVal = attr.substring(attrEq + 1).trim()
-                        attrName.equals("max-age", ignoreCase = true) &&
-                            (attrVal == "0" || (attrVal.toLongOrNull()?.let { it <= 0L } == true))
-                    }
-                }
-                if (isExpired) continue
-
-                byName[name] = pair
-            }
-            return byName.values.joinToString("; ")
-        }
+        const val SESSION_EXPIRED_MESSAGE = "Session expired — open Settings and tap Connect"
+        private const val EXPIRY_LEEWAY_SECONDS = 120L
 
         fun decodeDataUrl(dataUrl: String): TtsAudio {
             if (!dataUrl.startsWith("data:")) {

@@ -1,5 +1,7 @@
 # Hermes Voice — implementation spec (v1)
 
+> **Note:** The authentication layer and Settings connection flow have been superseded by browser OAuth (PKCE + loopback callback + bearer tokens) — see [`docs/SPEC-oauth.md`](SPEC-oauth.md).
+
 Build an Android app (Kotlin + Jetpack Compose) that turns the user's **Hermes Agent** gateway into the phone's
 **default voice assistant** on **GrapheneOS** (AOSP, no Google Play Services, no Google STT/TTS).
 

@@ -45,15 +45,18 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
 
 ## Requirements
 
-- A reachable **Hermes Agent** gateway (v1.0.x) with the **Webapp** listener enabled, and the Webapp
-  **username/password** (basic auth). Check on the Hermes host:
+- A reachable **Hermes Agent** gateway (v1.0.x) with the **Webapp** listener enabled (configured with Nous
+  Portal OAuth or another interactive sign-in provider). Check on the Hermes host:
   ```bash
   hermes webapp --status        # e.g. "Serving at http://127.0.0.1:30629"
   ```
   The app uses these gateway endpoints (verified against Hermes Agent v1.0.8):
-  `POST /auth/password-login` · `POST /api/auth/ws-ticket` · `WS /api/ws` (JSON-RPC) ·
-  `POST /api/audio/transcribe` · `POST /api/audio/speak` · `GET /api/audio/voice-config`.
-- A way for the phone to reach that listener. It binds loopback by default, so pick one:
+  `GET /auth/native/authorize` · `POST /auth/native/token` · `POST /auth/native/refresh` · `GET /api/auth/me` ·
+  `POST /api/auth/ws-ticket` · `WS /api/ws` (JSON-RPC) · `POST /api/audio/transcribe` ·
+  `POST /api/audio/speak` · `GET /api/audio/voice-config`.
+- A way for the phone to reach that listener. When the gateway has `webapp.public_url` configured (e.g.
+  `https://<machine>.<tailnet>.ts.net`), use that public URL as the app's **Server URL** so browser sign-in
+  redirects work cleanly. The listener binds loopback by default, so pick one:
   - **Tailscale Serve (recommended)**: put the phone and the Hermes host on the same tailnet and run
     `tailscale serve --bg <webapp-port>` on the Hermes host (or a container that can see it). The app then uses
     `https://<machine>.<tailnet>.ts.net` — real TLS, private to your tailnet. Never use `tailscale funnel`
@@ -61,25 +64,27 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
   - **Cloudflare Tunnel** to the Webapp port (gives an `https://…` URL without a VPN app).
   - **LAN only** (not recommended away from home): make the Webapp reachable on your LAN, e.g.
     `hermes config set webapp.host 0.0.0.0` (and optionally `hermes config set webapp.port 9120`) then restart
-    the gateway; use `http://<hermes-host-ip>:<port>`. The app allows cleartext HTTP, but your password travels
-    unencrypted — Settings warns about this.
+    the gateway; use `http://<hermes-host-ip>:<port>`. The app allows cleartext HTTP, but your sign-in token
+    travels unencrypted — Settings warns about this.
 - Android 9+ (GrapheneOS on a Pixel is the target).
 
 ## Install on GrapheneOS
 
-1. Build or take the signed APK: `dist/hermes-voice-0.1.0.apk` (or run `./gradlew :app:assembleRelease`).
+1. Build or take the signed APK: `dist/hermes-voice-0.2.0.apk` (or run `./gradlew :app:assembleRelease`).
 2. Install it — either
    ```bash
-   adb install -r dist/hermes-voice-0.1.0.apk
+   adb install -r dist/hermes-voice-0.2.0.apk
    ```
    or copy the APK to the phone and open it (GrapheneOS lets you install sideloaded APKs from Files).
 3. Make it the default assistant: **Settings → Apps → Default apps → Digital assistant app → Hermes Voice**.
    (The long-press-home / assistant gesture and the power-button assistant shortcut will now open it.)
 4. Grant permissions when asked: **Microphone** (voice input), **Notifications** (reminders), **Contacts**
    (optional, for "call <name>").
-5. Open **Hermes Voice** (or the assistant gesture) → gear icon → enter **Server URL**
-   (`https://<machine>.<tailnet>.ts.net` or `http://<ip>:<port>`), **Username** and **Password** →
-   **Save & test** → expect **Connected ✓**.
+5. Open **Hermes Voice** (or the assistant gesture) → gear icon → enter **Server URL** (use the gateway's
+   public URL, e.g. `https://<machine>.<tailnet>.ts.net`, when one is configured) → tap **Connect**. The
+   system browser opens Hermes sign-in (Nous Portal OAuth or the gateway's provider chooser); once signed in,
+   return to the app to see **Connected as …**. Tokens refresh automatically, and you can **Disconnect** or
+   **Reconnect** from Settings at any time.
 
 ## Usage
 
@@ -94,8 +99,9 @@ dentist"*, *"Open Spotify"*, *"Search for a recipe for lentil soup"*, *"Turn off
 ## Security & privacy
 
 - No Google Play Services, no Firebase, no telemetry, no analytics. No INTERNET traffic except to your Hermes URL.
-- Credentials live in the app's private `SharedPreferences` (sandboxed by Android); the session cookie, saved
-  conversation id and pending reminders live there too. `android:allowBackup="false"`.
+- No password is stored in the app. Only the OAuth bearer access/refresh tokens, account label, saved
+  conversation id and pending reminders live in the app's private `SharedPreferences` (sandboxed by Android),
+  and tokens refresh automatically. `android:allowBackup="false"`.
 - Prefer `https://` (Tailscale Serve / Cloudflare Tunnel). `http://` is allowed for LAN use and the Settings
   screen warns when the URL is unencrypted and not obviously private.
 - The model's `hermes-device` actions are validated and bounded (at most 5 actions per reply, duplicates
@@ -117,14 +123,17 @@ export PATH="$JAVA_HOME/bin:$PATH"
   JSON via `org.json` on device and a tiny pure-Kotlin parser for the device-action blocks (so the parser is
   unit-testable on the JVM).
 - `docs/SPEC.md` — full wire-protocol and behaviour spec (verified live against Hermes Agent 1.0.8).
+  `docs/SPEC-oauth.md` — browser OAuth (PKCE + loopback callback + bearer tokens) auth layer spec.
   `docs/SPEC-fixes.md` — the code-review fix pass.
 - Source layout (`app/src/main/java/com/hermesvoice/`): `MainActivity` (assist overlay UI), `VoiceViewModel`
-  (state machine), `SettingsActivity`, `HermesClient` (HTTP + WebSocket JSON-RPC), `VoiceRecorder` /
-  `VoiceEndpointer` / `PcmFrameAssembler` / `WavEncoder` (audio), `Prompts`, `DeviceActionParser`,
-  `DeviceActions`, `Reminders` (+ `ReminderReceiver`, `BootReceiver`), `SettingsStore`.
-- Tests: 35 JVM unit tests covering the action parser (blocks, cap/dedupe, malformed/deep JSON, CRLF, unclosed
-  fences), WAV header, VAD end-pointing (incl. scattered noise), PCM frame assembly for short reads, cookie
-  capture, URL normalisation/http warning, prompt contents.
+  (state machine), `SettingsActivity`, `NativeAuth` (PKCE + loopback OAuth callback server), `HermesClient`
+  (HTTP + WebSocket JSON-RPC), `VoiceRecorder` / `VoiceEndpointer` / `PcmFrameAssembler` / `WavEncoder`
+  (audio), `Prompts`, `DeviceActionParser`, `DeviceActions`, `Reminders` (+ `ReminderReceiver`,
+  `BootReceiver`), `SettingsStore`.
+- Tests: JVM unit tests covering PKCE / authorize URLs / loopback callback parsing & server, the action
+  parser (blocks, cap/dedupe, malformed/deep JSON, CRLF, unclosed fences), WAV header, VAD end-pointing
+  (incl. scattered noise), PCM frame assembly for short reads, URL normalisation/http warning, prompt
+  contents.
 - Release signing: configure your own release keystore in `keystore.properties` (gitignored — never commit the keystore or passwords). Keep it safe — losing it means future updates cannot install over yours.
 - Emulator notes (for headless CI-like testing): use an AOSP `default;x86_64` image. Without KVM, run
   `ANDROID_I_WANT_MY_TCG=yes emulator -avd hv_phone -accel off -gpu swiftshader_indirect -no-window -no-audio`;

@@ -51,7 +51,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(
         UiState(
             isConfigured = settingsStore.isConfigured,
-            statusText = if (settingsStore.isConfigured) "Ready" else "Not configured",
+            statusText = if (settingsStore.isConfigured) "Ready" else "Not connected",
         )
     )
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
@@ -64,12 +64,22 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshConfiguration() {
         val configured = settingsStore.isConfigured
         _uiState.update { cur ->
+            val clearExpiredError = configured &&
+                cur.phase == VoicePhase.Error &&
+                cur.error == HermesClient.SESSION_EXPIRED_MESSAGE
             val status = when {
-                !configured -> "Not configured"
-                cur.phase == VoicePhase.Idle && cur.statusText == "Not configured" -> "Ready"
+                !configured -> "Not connected"
+                clearExpiredError -> "Ready"
+                cur.phase == VoicePhase.Idle && cur.statusText == "Not connected" -> "Ready"
                 else -> cur.statusText
             }
-            cur.copy(isConfigured = configured, statusText = status)
+            cur.copy(
+                phase = if (clearExpiredError) VoicePhase.Idle else cur.phase,
+                isConfigured = configured,
+                statusText = status,
+                error = if (clearExpiredError) null else cur.error,
+                canRetry = if (clearExpiredError) false else cur.canRetry,
+            )
         }
     }
 
@@ -81,7 +91,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.value = UiState(
             phase = VoicePhase.Idle,
             isConfigured = configured,
-            statusText = if (configured) "New conversation" else "Not configured",
+            statusText = if (configured) "New conversation" else "Not connected",
         )
     }
 
@@ -407,7 +417,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             if (cur.phase == VoicePhase.Listening) {
                 cur.copy(
                     phase = VoicePhase.Idle,
-                    statusText = if (cur.isConfigured) "Ready" else "Not configured",
+                    statusText = if (cur.isConfigured) "Ready" else "Not connected",
                     micLevel = 0f,
                 )
             } else {

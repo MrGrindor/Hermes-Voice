@@ -2,7 +2,7 @@
 <resources>
     <string name="app_name">Hermes Voice</string>
     <string name="settings_title">Settings</string>
-    <string name="not_configured_message">Connect to your Hermes gateway to start using Hermes Voice.</string>
+    <string name="not_configured_message">Not connected — open Settings and tap Connect.</string>
     <string name="open_settings">Open settings</string>
     <string name="type_instead">Type instead…</string>
     <string name="mic_permission_needed">Microphone permission needed</string>
