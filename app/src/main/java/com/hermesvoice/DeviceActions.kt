@@ -1,7 +1,6 @@
 package com.hermesvoice
 
 import android.Manifest
-import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -22,16 +21,31 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+/**
+ * Pure security guards for device actions (unit-testable without Android framework).
+ */
+object DeviceActionGuards {
+    private val CANCEL_KEYWORDS = Regex(
+        "\\b(?:cancel|clear|delete|remove|stop|wipe|reset|dismiss|forget)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun isExplicitCancelRequest(text: String): Boolean {
+        if (text.isBlank()) return false
+        return CANCEL_KEYWORDS.containsMatchIn(text)
+    }
+}
+
 class DeviceActions(context: Context) {
     private val appContext = context.applicationContext
 
-    fun execute(action: DeviceAction): String {
+    fun execute(action: DeviceAction, userText: String): String {
         return try {
             when (action.type) {
                 "set_timer" -> setTimer(action)
                 "set_alarm" -> setAlarm(action)
                 "set_reminder" -> setReminder(action)
-                "cancel_reminders" -> cancelReminders()
+                "cancel_reminders" -> cancelReminders(userText)
                 "open_app" -> openApp(action)
                 "web_search" -> webSearch(action)
                 "call" -> callTarget(action)
@@ -88,8 +102,9 @@ class DeviceActions(context: Context) {
     }
 
     private fun setReminder(action: DeviceAction): String {
-        val text = action.stringArg("text")?.trim().orEmpty()
-        if (text.isEmpty()) return "Unsupported: set_reminder"
+        val rawText = action.stringArg("text")?.trim().orEmpty()
+        if (rawText.isEmpty()) return "Unsupported: set_reminder"
+        val text = Reminders.clampText(rawText)
 
         val now = System.currentTimeMillis()
         val triggerAt = when (val result = computeReminderTriggerAt(action, now)) {
@@ -99,7 +114,9 @@ class DeviceActions(context: Context) {
         }
 
         val id = Reminders.newId()
-        Reminders.schedule(appContext, id, text, triggerAt)
+        if (!Reminders.schedule(appContext, id, text, triggerAt)) {
+            return "Too many reminders — clear some first"
+        }
 
         val zone = ZoneId.systemDefault()
         val zdt = Instant.ofEpochMilli(triggerAt).atZone(zone)
@@ -172,7 +189,10 @@ class DeviceActions(context: Context) {
         return null
     }
 
-    private fun cancelReminders(): String {
+    private fun cancelReminders(userText: String): String {
+        if (!DeviceActionGuards.isExplicitCancelRequest(userText)) {
+            return "Not cancelled — ask again to confirm"
+        }
         val count = Reminders.cancelAll(appContext)
         return "Cleared $count reminders"
     }
@@ -215,20 +235,12 @@ class DeviceActions(context: Context) {
         val query = action.stringArg("query")?.trim().orEmpty()
         if (query.isEmpty()) return "Unsupported: web_search"
 
-        val searchIntent = Intent(Intent.ACTION_WEB_SEARCH).apply {
-            putExtra(SearchManager.QUERY, query)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        if (launchSafe(searchIntent)) {
-            return "Searching · $query"
-        }
-
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val fallbackIntent = Intent(
+        val searchIntent = Intent(
             Intent.ACTION_VIEW,
             Uri.parse("https://duckduckgo.com/?q=$encoded"),
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (!launchSafe(fallbackIntent)) return "No app found for web_search"
+        if (!launchSafe(searchIntent)) return "No app found for web_search"
         return "Searching · $query"
     }
 

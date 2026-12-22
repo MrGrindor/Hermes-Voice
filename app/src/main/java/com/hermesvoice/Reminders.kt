@@ -26,6 +26,10 @@ data class ReminderEntry(
 object Reminders {
     const val CHANNEL_ID = "reminders"
     const val EXTRA_REMINDER_ID = "id"
+    const val MAX_REMINDERS = 50
+    const val MAX_TEXT_LENGTH = 200
+
+    fun clampText(text: String): String = text.trim().take(MAX_TEXT_LENGTH)
 
     fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(6)
 
@@ -36,9 +40,10 @@ object Reminders {
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
+                if (out.size >= MAX_REMINDERS) break
                 val obj = arr.optJSONObject(i) ?: continue
                 val id = obj.optString("id", "")
-                val text = obj.optString("text", "")
+                val text = clampText(obj.optString("text", ""))
                 val triggerAt = obj.optLong("triggerAt", 0L)
                 if (id.isNotEmpty() && text.isNotEmpty() && triggerAt > 0L) {
                     out.add(ReminderEntry(id = id, text = text, triggerAt = triggerAt))
@@ -51,24 +56,28 @@ object Reminders {
 
     fun saveAll(context: Context, entries: List<ReminderEntry>) {
         val arr = JSONArray()
-        for (entry in entries) {
+        for (entry in entries.take(MAX_REMINDERS)) {
             arr.put(
                 JSONObject()
                     .put("id", entry.id)
-                    .put("text", entry.text)
+                    .put("text", clampText(entry.text))
                     .put("triggerAt", entry.triggerAt)
             )
         }
         SettingsStore(context).remindersJson = arr.toString()
     }
 
-    fun schedule(context: Context, id: String, text: String, triggerAt: Long) {
+    fun schedule(context: Context, id: String, text: String, triggerAt: Long): Boolean {
         val appContext = context.applicationContext
-        val updated = loadAll(appContext)
-            .filterNot { it.id == id }
-            .plus(ReminderEntry(id = id, text = text, triggerAt = triggerAt))
+        val clampedText = clampText(text)
+        val existing = loadAll(appContext).filterNot { it.id == id }
+        if (existing.size >= MAX_REMINDERS) {
+            return false
+        }
+        val updated = existing.plus(ReminderEntry(id = id, text = clampedText, triggerAt = triggerAt))
         saveAll(appContext, updated)
         scheduleAlarm(appContext, id, triggerAt)
+        return true
     }
 
     fun cancelAll(context: Context): Int {
@@ -177,6 +186,13 @@ class ReminderReceiver : BroadcastReceiver() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val publicNotification = NotificationCompat.Builder(context, Reminders.CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_voice)
+            .setContentTitle("Hermes Voice")
+            .setContentText("Reminder")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+
         val notification = NotificationCompat.Builder(context, Reminders.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_voice)
             .setContentTitle("Reminder")
@@ -184,6 +200,8 @@ class ReminderReceiver : BroadcastReceiver() {
             .setStyle(NotificationCompat.BigTextStyle().bigText(entry.text))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
             .setAutoCancel(true)
             .setContentIntent(contentIntent)
             .build()

@@ -6,6 +6,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -21,7 +22,7 @@ class CallbackServerTest {
         val port = server.start()
         try {
             val callbackDeferred = async(Dispatchers.IO) {
-                server.awaitCallback(timeoutMs = 5_000L)
+                server.awaitCallback(timeoutMs = 5_000L, expectedState = "s1")
             }
 
             val (status, contentType, body) = withContext(Dispatchers.IO) {
@@ -46,7 +47,7 @@ class CallbackServerTest {
         val port = server.start()
         try {
             val callbackDeferred = async(Dispatchers.IO) {
-                server.awaitCallback(timeoutMs = 5_000L)
+                server.awaitCallback(timeoutMs = 5_000L, expectedState = "s2")
             }
 
             val (faviconStatus, _, _) = withContext(Dispatchers.IO) {
@@ -75,7 +76,7 @@ class CallbackServerTest {
         var idleSocket: Socket? = null
         try {
             val callbackDeferred = async(Dispatchers.IO) {
-                server.awaitCallback(timeoutMs = 5_000L)
+                server.awaitCallback(timeoutMs = 5_000L, expectedState = "s2")
             }
 
             // Open a speculative/preconnect socket that sends nothing and stays open.
@@ -108,12 +109,108 @@ class CallbackServerTest {
     }
 
     @Test
+    fun mismatchedStateIsRejectedAndKeepsWaiting() = runBlocking {
+        val server = CallbackServer()
+        val port = server.start()
+        try {
+            val callbackDeferred = async(Dispatchers.IO) {
+                server.awaitCallback(timeoutMs = 5_000L, expectedState = "GOOD_STATE")
+            }
+
+            val startNs = System.nanoTime()
+            val (badStatus, badContentType, badBody) = withContext(Dispatchers.IO) {
+                httpGet("http://127.0.0.1:$port/callback?code=x&state=WRONG")
+            }
+            assertEquals(400, badStatus)
+            assertTrue("Expected text/html, got $badContentType", badContentType.contains("text/html"))
+            assertTrue("Expected invalid state copy, got $badBody", badBody.contains("Invalid sign-in state."))
+            assertFalse("Server must keep waiting after mismatched state", callbackDeferred.isCompleted)
+
+            val (goodStatus, goodContentType, goodBody) = withContext(Dispatchers.IO) {
+                httpGet("http://127.0.0.1:$port/callback?code=real_code&state=GOOD_STATE")
+            }
+            val result = callbackDeferred.await()
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+            assertEquals(200, goodStatus)
+            assertTrue("Expected text/html, got $goodContentType", goodContentType.contains("text/html"))
+            assertTrue("Expected HTML body, got $goodBody", goodBody.contains("Signed in"))
+            assertEquals("real_code", result.code)
+            assertEquals("GOOD_STATE", result.state)
+            assertNull(result.error)
+            assertTrue("Expected fast completion after valid state: elapsed=${elapsedMs}ms", elapsedMs < 3_000L)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun errorRequiresMatchingState() = runBlocking {
+        val server = CallbackServer()
+        val port = server.start()
+        try {
+            val callbackDeferred = async(Dispatchers.IO) {
+                server.awaitCallback(timeoutMs = 5_000L, expectedState = "EXPECTED_STATE")
+            }
+
+            val (badStatus, _, badBody) = withContext(Dispatchers.IO) {
+                httpGet("http://127.0.0.1:$port/callback?error=access_denied&error_description=Spoofed&state=WRONG")
+            }
+            assertEquals(400, badStatus)
+            assertTrue("Expected invalid state copy, got $badBody", badBody.contains("Invalid sign-in state."))
+            assertFalse("Mismatched-state error must not complete flow", callbackDeferred.isCompleted)
+
+            val (goodStatus, goodContentType, goodBody) = withContext(Dispatchers.IO) {
+                httpGet("http://127.0.0.1:$port/callback?error=access_denied&error_description=Denied&state=EXPECTED_STATE")
+            }
+            val result = callbackDeferred.await()
+
+            assertEquals(200, goodStatus)
+            assertTrue("Expected text/html, got $goodContentType", goodContentType.contains("text/html"))
+            assertTrue("Expected error HTML body, got $goodBody", goodBody.contains("Sign-in did not complete"))
+            assertEquals("access_denied", result.error)
+            assertEquals("Denied", result.errorDescription)
+            assertEquals("EXPECTED_STATE", result.state)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun missingCodeWithMatchingStateIsRejectedAndKeepsWaiting() = runBlocking {
+        val server = CallbackServer()
+        val port = server.start()
+        try {
+            val callbackDeferred = async(Dispatchers.IO) {
+                server.awaitCallback(timeoutMs = 5_000L, expectedState = "STATE_OK")
+            }
+
+            val (badStatus, _, badBody) = withContext(Dispatchers.IO) {
+                httpGet("http://127.0.0.1:$port/callback?state=STATE_OK")
+            }
+            assertEquals(400, badStatus)
+            assertTrue("Expected missing code copy, got $badBody", badBody.contains("Missing authorization code."))
+            assertFalse("Missing code must not complete flow", callbackDeferred.isCompleted)
+
+            val (goodStatus, _, _) = withContext(Dispatchers.IO) {
+                httpGet("http://127.0.0.1:$port/callback?code=ok&state=STATE_OK")
+            }
+            val result = callbackDeferred.await()
+            assertEquals(200, goodStatus)
+            assertEquals("ok", result.code)
+            assertEquals("STATE_OK", result.state)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
     fun throwsAuthTimeoutExceptionWhenNoCallbackArrives() = runBlocking {
         val server = CallbackServer()
         server.start()
         var timedOut = false
         try {
-            server.awaitCallback(timeoutMs = 150L)
+            server.awaitCallback(timeoutMs = 150L, expectedState = "s_timeout")
         } catch (_: AuthTimeoutException) {
             timedOut = true
         } finally {

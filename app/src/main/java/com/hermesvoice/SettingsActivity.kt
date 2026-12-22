@@ -183,7 +183,7 @@ private fun SettingsScreen(
             }
 
             is AuthFlowState.Succeeded -> {
-                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Succeeded (${state.label})")
+                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Succeeded")
                 syncConnectionState()
                 isSuccess = true
                 isNeutralStatus = false
@@ -208,7 +208,7 @@ private fun SettingsScreen(
             ""
         } else {
             try {
-                ServerUrl.normalizeBaseUrl(rawUrl)
+                ServerUrl.requireSecureUrl(rawUrl)
             } catch (e: IllegalArgumentException) {
                 isSuccess = false
                 isNeutralStatus = false
@@ -261,20 +261,30 @@ private fun SettingsScreen(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            val showHttpWarning = ServerUrl.isInsecurePublicHttpUrl(serverUrl)
+            val showPublicHttpError = ServerUrl.isInsecurePublicHttpUrl(serverUrl)
+            val showPrivateHttpWarning = ServerUrl.isPrivateHttpUrl(serverUrl)
             OutlinedTextField(
                 value = serverUrl,
                 onValueChange = { serverUrl = it },
                 label = { Text("Server URL") },
                 placeholder = { Text("https://your-machine.tailnet.ts.net") },
                 supportingText = {
-                    if (showHttpWarning) {
-                        Text(
-                            text = "Unencrypted http:// — your sign-in token is sent in clear text. Use https:// (e.g. Tailscale Serve) unless this is a private LAN.",
-                            color = Color(0xFFFFB74D),
-                        )
-                    } else {
-                        Text("e.g. https://host.tailnet.ts.net or http://192.168.1.50:30629")
+                    when {
+                        showPublicHttpError -> {
+                            Text(
+                                text = "Plain http:// is only allowed for private LAN addresses — use https:// instead.",
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        showPrivateHttpWarning -> {
+                            Text(
+                                text = "Unencrypted http:// — your sign-in token is sent in clear text on your LAN. Prefer https:// (e.g. Tailscale Serve).",
+                                color = Color(0xFFFFB74D),
+                            )
+                        }
+                        else -> {
+                            Text("Use https:// (e.g. Tailscale Serve). Plain http:// is accepted only for private LAN IPs.")
+                        }
                     }
                 },
                 singleLine = true,

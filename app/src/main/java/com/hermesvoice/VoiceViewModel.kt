@@ -283,7 +283,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             val parsed = DeviceActionParser.parse(rawReply)
             val actionChips = if (parsed.actions.isNotEmpty()) {
                 withContext(Dispatchers.IO) {
-                    parsed.actions.map { action -> deviceActions.execute(action) }
+                    parsed.actions.map { action -> deviceActions.execute(action, userUtterance) }
                 }
             } else {
                 emptyList()
@@ -362,6 +362,13 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             activePlayer = player
         }
 
+        fun deleteTempFileQuietly() {
+            try {
+                file.delete()
+            } catch (_: Exception) {
+            }
+        }
+
         fun cleanupAndResume() {
             synchronized(playerLock) {
                 if (activePlayer === player) {
@@ -369,6 +376,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             releaseQuietly(player)
+            deleteTempFileQuietly()
             if (cont.isActive) {
                 cont.resume(Unit)
             }
@@ -381,6 +389,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             releaseQuietly(player)
+            deleteTempFileQuietly()
         }
 
         try {

@@ -29,15 +29,15 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
 | `set_reminder` | "Remind me in 20 minutes to check the oven" | In-app `AlarmManager` (exact, Doze-safe) → high-priority notification |
 | `cancel_reminders` | "Cancel all my reminders" | Clears pending in-app reminders |
 | `open_app` | "Open Spotify" | Launches the matching launcher activity |
-| `web_search` | "Search for the weather tomorrow" | `ACTION_WEB_SEARCH`, falls back to DuckDuckGo in the browser |
+| `web_search` | "Search for the weather tomorrow" | Opens DuckDuckGo (`https://duckduckgo.com/?q=…`) in the browser |
 | `call` | "Call 555-1234" / "Call Mom" | Opens the dialer (`ACTION_DIAL`). Contact names need Contacts permission |
 | `flashlight` | "Turn on the flashlight" | `CameraManager.setTorchMode` |
 
 Other abilities come from Hermes itself (questions, research, calendar/email tools, notes, cron, …) — anything
 the agent can do, it can answer aloud.
 
-Text input is always available too ("Type instead…"), and an automation hook lets you submit a prompt
-directly:
+Text input is always available too ("Type instead…"), and an automation hook lets you **prefill** the prompt
+field (the user must still tap Send — external text is never sent automatically):
 
 ```bash
 adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for 5 minutes"
@@ -64,8 +64,8 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
   - **Cloudflare Tunnel** to the Webapp port (gives an `https://…` URL without a VPN app).
   - **LAN only** (not recommended away from home): make the Webapp reachable on your LAN, e.g.
     `hermes config set webapp.host 0.0.0.0` (and optionally `hermes config set webapp.port 9120`) then restart
-    the gateway; use `http://<hermes-host-ip>:<port>`. The app allows cleartext HTTP, but your sign-in token
-    travels unencrypted — Settings warns about this.
+    the gateway; use `http://<hermes-host-ip>:<port>`. Plain `http://` is accepted only for literal private
+    LAN IPs (and `localhost`), and your sign-in token travels unencrypted — Settings warns about this.
 - Android 9+ (GrapheneOS on a Pixel is the target).
 
 ## Install on GrapheneOS
@@ -97,7 +97,8 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
 
 ## Usage
 
-Trigger the assistant (long-press home / assistant gesture). It starts listening; speak, then pause — the
+Trigger the assistant (long-press home / assistant gesture) and tap the mic button to speak (or enable
+**Listen automatically** in Settings for hands-free listening). Speak, then pause — the
 reply appears and is read aloud (if "Speak replies" is on), and requested phone actions run and show as chips.
 Tap the mic to stop recording early, type instead, or tap the refresh icon for a new conversation. The card
 closes automatically 6 s after a spoken exchange.
@@ -108,17 +109,32 @@ dentist"*, *"Open Spotify"*, *"Search for a recipe for lentil soup"*, *"Turn off
 ## Security & privacy
 
 - No Google Play Services, no Firebase, no telemetry, no analytics. No INTERNET traffic except to your Hermes URL.
-- No password is stored in the app. Only the OAuth bearer access/refresh tokens, account label, saved
-  conversation id and pending reminders live in the app's private `SharedPreferences` (sandboxed by Android),
-  and tokens refresh automatically. `android:allowBackup="false"`.
-- Prefer `https://` (Tailscale Serve / Cloudflare Tunnel). `http://` is allowed for LAN use and the Settings
-  screen warns when the URL is unencrypted and not obviously private.
-- The model's `hermes-device` actions are validated and bounded (at most 5 actions per reply, duplicates
-  dropped, numeric ranges clamped, unknown types ignored). `call` only opens the dialer — it never places a
-  call; timers/alarms use the system Clock via standard intents.
-- Because `ACTION_ASSIST` is exported so the system can launch it, any app on the phone could start the
-  activity explicitly; with "Listen automatically" on, that would begin a recording. Keep the mic permission
-  grant deliberate and turn off "Listen automatically" if this matters to you.
+- **No auto-submit from external intents**: `--es prompt "…"` only **prefills** the text input field — the user
+  must tap Send (external text is never sent automatically, and a prefilled prompt never starts listening or
+  auto-dismisses).
+- **Listen automatically defaults OFF**: because `ACTION_ASSIST` is exported so the system can launch it, any
+  app on the phone could start the activity explicitly. "Listen automatically" is off by default for this
+  reason; enable it in Settings if you want hands-free listening.
+- **Transport security**: use `https://` (Tailscale Serve / Cloudflare Tunnel). Plain `http://` is accepted
+  only for literal private LAN IP addresses (and `localhost`) — public hosts and hostnames such as `.ts.net`
+  or `.local` require `https://`. OkHttp automatic redirects (`followRedirects` and `followSslRedirects`) are
+  disabled so requests are never silently downgraded or re-POSTed.
+- **Token storage & disconnect**: no password is stored in the app. OAuth bearer access/refresh tokens,
+  account label, saved conversation id and pending reminders are stored unencrypted in the app's private
+  `SharedPreferences` (accepted; sandboxed by Android, `android:allowBackup="false"`, and excluded from cloud
+  backup and device-to-device transfer via `data_extraction_rules.xml`). Tokens refresh automatically.
+  **Disconnect** removes tokens from the device only — the gateway has no revoke endpoint for native tokens,
+  so previously issued tokens expire on their own TTL.
+- **Lock-screen & temp-file hygiene**: reminder and sign-in notifications use `VISIBILITY_PRIVATE` with
+  generic public lock-screen text; account labels/emails are not written to logs; TTS audio temp files are
+  deleted when playback finishes or errors.
+- **Prompt-injection & device-action limits**: model-emitted `hermes-device` actions are validated and bounded
+  (at most 5 actions per reply, duplicates dropped, numeric ranges clamped, reminders capped at 50 entries and
+  200 characters, unknown types ignored). `cancel_reminders` is guarded by a keyword check against the user's
+  actual utterance, `call` only opens the dialer (never places a call), and `web_search` always opens a fixed
+  URL-encoded DuckDuckGo URL. Other device actions (timers, alarms, reminders, opening apps, flashlight) still
+  auto-run on the assistant's reply — keep this residual prompt-injection risk in mind when using Hermes with
+  untrusted external content.
 
 ## Development
 
@@ -136,6 +152,7 @@ export PATH="$JAVA_HOME/bin:$PATH"
   `docs/SPEC-oauth-fix.md` — application-scoped sign-in flow, `AuthCallbackService` foreground service, and
   concurrent callback server fix.
   `docs/SPEC-fixes.md` — the code-review fix pass.
+  `docs/SPEC-security.md` — the security hardening pass (S1–S9).
 - Source layout (`app/src/main/java/com/hermesvoice/`): `MainActivity` (assist overlay UI), `VoiceViewModel`
   (state machine), `SettingsActivity`, `NativeAuth` (PKCE + loopback OAuth callback server), `NativeAuthFlow`
   (application-scoped OAuth state machine), `AuthCallbackService` (`dataSync` foreground service keeping the
@@ -143,10 +160,10 @@ export PATH="$JAVA_HOME/bin:$PATH"
   (HTTP + WebSocket JSON-RPC), `VoiceRecorder` / `VoiceEndpointer` / `PcmFrameAssembler` / `WavEncoder`
   (audio), `Prompts`, `DeviceActionParser`, `DeviceActions`, `Reminders` (+ `ReminderReceiver`,
   `BootReceiver`), `SettingsStore`.
-- Tests: JVM unit tests covering PKCE / authorize URLs / loopback callback parsing & server, the action
-  parser (blocks, cap/dedupe, malformed/deep JSON, CRLF, unclosed fences), WAV header, VAD end-pointing
-  (incl. scattered noise), PCM frame assembly for short reads, URL normalisation/http warning, prompt
-  contents.
+- Tests: JVM unit tests covering PKCE / authorize URLs / loopback callback parsing & server (incl. state
+  validation), device-action guards and parser (blocks, cap/dedupe, malformed/deep JSON, CRLF, unclosed
+  fences), WAV header, VAD end-pointing (incl. scattered noise), PCM frame assembly for short reads, URL
+  normalisation/cleartext policy, prompt contents.
 - Release signing: configure your own release keystore in `keystore.properties` (gitignored — never commit the keystore or passwords). Keep it safe — losing it means future updates cannot install over yours.
 - Emulator notes (for headless CI-like testing): use an AOSP `default;x86_64` image. Without KVM, run
   `ANDROID_I_WANT_MY_TCG=yes emulator -avd hv_phone -accel off -gpu swiftshader_indirect -no-window -no-audio`;

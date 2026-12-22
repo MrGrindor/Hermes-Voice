@@ -106,7 +106,7 @@ class MainActivity : ComponentActivity() {
     private val viewModel: VoiceViewModel by viewModels()
     private val launchedFromAssistState = mutableStateOf(false)
     private val assistTriggerSeq = mutableIntStateOf(0)
-    private val pendingPromptState = mutableStateOf<String?>(null)
+    private val prefillPromptState = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -115,7 +115,8 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             updateAssistState(intent)
         } else {
-            launchedFromAssistState.value = intent?.action == Intent.ACTION_ASSIST
+            val hasPrefill = !intent?.getStringExtra(EXTRA_PROMPT).isNullOrBlank()
+            launchedFromAssistState.value = intent?.action == Intent.ACTION_ASSIST && !hasPrefill
         }
 
         setContent {
@@ -123,18 +124,9 @@ class MainActivity : ComponentActivity() {
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
                 val launchedFromAssist by launchedFromAssistState
                 val triggerSeq by assistTriggerSeq
-                val pendingPrompt by pendingPromptState
+                val prefillPrompt by prefillPromptState
 
                 var autoDismissCancelled by remember { mutableStateOf(false) }
-
-                // Integration hook: `am start … --es prompt "…"` (or a shortcut) submits text directly.
-                LaunchedEffect(pendingPrompt) {
-                    val prompt = pendingPrompt?.trim()
-                    if (!prompt.isNullOrEmpty()) {
-                        pendingPromptState.value = null
-                        viewModel.submitText(prompt)
-                    }
-                }
 
                 val micPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission(),
@@ -229,6 +221,11 @@ class MainActivity : ComponentActivity() {
 
                 AssistantOverlay(
                     state = state,
+                    prefill = prefillPrompt,
+                    onPrefillConsumed = {
+                        autoDismissCancelled = true
+                        prefillPromptState.value = null
+                    },
                     onUserInteraction = { autoDismissCancelled = true },
                     onDismiss = {
                         viewModel.cancelActiveWork()
@@ -283,16 +280,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateAssistState(intent: Intent?) {
+        val prompt = intent?.getStringExtra(EXTRA_PROMPT)?.trim()?.takeIf { it.isNotEmpty() }
         val isAssist = intent?.action == Intent.ACTION_ASSIST
-        launchedFromAssistState.value = isAssist
-        if (isAssist) {
+        launchedFromAssistState.value = isAssist && prompt == null
+        if (prompt != null) {
+            prefillPromptState.value = prompt
+        } else if (isAssist) {
             assistTriggerSeq.intValue += 1
         }
-        intent?.getStringExtra(EXTRA_PROMPT)?.let { pendingPromptState.value = it }
     }
 
     companion object {
-        /** Optional text prompt submitted on launch (automation / shortcut hook). */
+        /** Optional text prefilled into the prompt input on launch (never auto-submitted). */
         const val EXTRA_PROMPT = "prompt"
     }
 }
@@ -301,6 +300,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun AssistantOverlay(
     state: UiState,
+    prefill: String?,
+    onPrefillConsumed: () -> Unit,
     onUserInteraction: () -> Unit,
     onDismiss: () -> Unit,
     onNewConversation: () -> Unit,
@@ -313,6 +314,13 @@ private fun AssistantOverlay(
     var inputText by remember { mutableStateOf("") }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+
+    LaunchedEffect(prefill) {
+        if (!prefill.isNullOrBlank()) {
+            inputText = prefill
+            onPrefillConsumed()
+        }
+    }
 
     Box(
         modifier = Modifier

@@ -98,10 +98,17 @@ class AuthCallbackService : Service() {
             } else {
                 "Signed in — tap to return to Hermes Voice"
             }
+            val publicNotification = NotificationCompat.Builder(this, CHANNEL_RESULT)
+                .setSmallIcon(R.drawable.ic_stat_voice)
+                .setContentTitle("Hermes Voice")
+                .setContentText("Sign-in updated")
+                .build()
             val notification = NotificationCompat.Builder(this, CHANNEL_RESULT)
                 .setSmallIcon(R.drawable.ic_stat_voice)
                 .setContentTitle("Hermes Voice")
                 .setContentText(text)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicNotification)
                 .setAutoCancel(true)
                 .setContentIntent(settingsPendingIntent(REQ_RESULT))
                 .build()

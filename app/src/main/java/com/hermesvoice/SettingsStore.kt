@@ -38,13 +38,45 @@ object ServerUrl {
         return normalized
     }
 
+    fun requireSecureUrl(raw: String): String {
+        val normalized = normalizeBaseUrl(raw)
+        if (normalized.startsWith("http://")) {
+            val host = try {
+                URI(normalized).host
+            } catch (_: Exception) {
+                null
+            }.orEmpty()
+            if (!isPrivateHost(host)) {
+                throw IllegalArgumentException(
+                    "Plain http:// is only allowed for private LAN addresses — use https:// for $host"
+                )
+            }
+        }
+        return normalized
+    }
+
     fun toWebSocketBaseUrl(baseUrl: String): String {
-        val normalized = normalizeBaseUrl(baseUrl)
+        val normalized = requireSecureUrl(baseUrl)
         return when {
             normalized.startsWith("https://") -> "wss://" + normalized.removePrefix("https://")
             normalized.startsWith("http://") -> "ws://" + normalized.removePrefix("http://")
             else -> throw IllegalArgumentException("Unsupported URL scheme: $normalized")
         }
+    }
+
+    fun isPrivateHttpUrl(raw: String): Boolean {
+        val normalized = try {
+            normalizeBaseUrl(raw)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        if (!normalized.startsWith("http://")) return false
+        val host = try {
+            URI(normalized).host
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        return isPrivateHost(host)
     }
 
     fun isInsecurePublicHttpUrl(raw: String): Boolean {
@@ -75,8 +107,6 @@ object ServerUrl {
         if (host.isEmpty()) return false
 
         if (host == "localhost") return true
-        if (host.endsWith(".local") && host.length > ".local".length) return true
-        if (host.endsWith(".ts.net") && host.length > ".ts.net".length) return true
 
         parseIpv4(host)?.let { octets ->
             return octets[0] == 127 ||
@@ -190,7 +220,7 @@ class SettingsStore(context: Context) {
         }
 
     var autoListen: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_LISTEN, true)
+        get() = prefs.getBoolean(KEY_AUTO_LISTEN, false)
         set(value) {
             prefs.edit().putBoolean(KEY_AUTO_LISTEN, value).apply()
         }
@@ -250,7 +280,7 @@ class SettingsStore(context: Context) {
         }
     }
 
-    fun normalizedBaseUrl(): String = ServerUrl.normalizeBaseUrl(baseUrl)
+    fun normalizedBaseUrl(): String = ServerUrl.requireSecureUrl(baseUrl)
 
     fun webSocketBaseUrl(): String = ServerUrl.toWebSocketBaseUrl(baseUrl)
 

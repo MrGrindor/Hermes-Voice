@@ -47,6 +47,7 @@ object NativeAuthFlow {
     }
 
     fun begin(context: Context, baseUrl: String): String {
+        val safeBaseUrl = ServerUrl.requireSecureUrl(baseUrl)
         val appContext = context.applicationContext
 
         // Cancel any in-flight flow before starting a new one.
@@ -80,7 +81,7 @@ object NativeAuthFlow {
         val expectedState = Pkce.newState()
         val redirectUri = NativeAuthUrls.buildRedirectUri(port)
         val authorizeUrl = NativeAuthUrls.buildAuthorizeUrl(
-            baseUrl = baseUrl,
+            baseUrl = safeBaseUrl,
             redirectUri = redirectUri,
             codeChallenge = challenge,
             state = expectedState,
@@ -101,9 +102,17 @@ object NativeAuthFlow {
 
         val job = scope.launch {
             try {
-                val callback = server.awaitCallback(timeoutMs = CALLBACK_TIMEOUT_MS)
-                val stateOk = callback.state == expectedState
+                val callback = server.awaitCallback(
+                    timeoutMs = CALLBACK_TIMEOUT_MS,
+                    expectedState = expectedState,
+                )
+                val stateOk = constantTimeEquals(callback.state, expectedState)
                 Log.i(TAG, "callback received, state ok=$stateOk, error=${callback.error ?: "none"}")
+
+                if (!stateOk) {
+                    failFlow(flowId, appContext, "Sign-in failed (state mismatch)")
+                    return@launch
+                }
 
                 if (!callback.error.isNullOrBlank()) {
                     val detail = if (!callback.errorDescription.isNullOrBlank()) {
@@ -112,11 +121,6 @@ object NativeAuthFlow {
                         callback.error
                     }
                     failFlow(flowId, appContext, "Sign-in failed: $detail")
-                    return@launch
-                }
-
-                if (!stateOk) {
-                    failFlow(flowId, appContext, "Sign-in failed (state mismatch)")
                     return@launch
                 }
 
@@ -135,7 +139,7 @@ object NativeAuthFlow {
                 client.exchangeNativeCode(code, verifier)
                 val label = client.connectionSummary()
                 if (updateStateIfCurrent(flowId, AuthFlowState.Succeeded(label))) {
-                    Log.i(TAG, "signed in as $label")
+                    Log.i(TAG, "signed in")
                     AuthCallbackService.finish(appContext, success = true, label = label)
                 }
             } catch (e: CancellationException) {
