@@ -135,6 +135,12 @@ to Hermes from the car screen.
     **Hermes Voice → Settings** before driving (a notification appears; tap **Stop** or switch it off when
     done). Without it the tile shows *Car mic off* when you tap Talk. The toggle only matters for this
     fallback path.
+  - **"No sound from the car mic"**: the host's microphone stream carried only silence. In a real car
+    with AARE (seen in a real car) this most likely means the car refused AARE's mic request and AARE fell back to
+    the phone's mic, which Android mutes while AARE runs in the background: look for
+    `AareMic: car microphone refused, using the phone's` and AARE's `no microphone foreground type` in
+    `adb logcat -s AareMic AareCarApp HermesVoice`; Hermes logs one `car mic: …` summary line per attempt
+    (bytes, peak, outcome). Details in `docs/SPEC-car.md` → *AARE car microphone in a real car*.
 - **Connection & replies**: reuses the phone app's Hermes connection (same OAuth tokens and session). Connect
   once in **Hermes Voice → Settings → Connect** on the phone and grant Microphone permission there first.
   Replies are always read aloud in the car.

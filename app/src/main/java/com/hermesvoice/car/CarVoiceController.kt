@@ -17,6 +17,7 @@ import com.hermesvoice.DeviceActionParser
 import com.hermesvoice.DeviceActions
 import com.hermesvoice.HermesClient
 import com.hermesvoice.Prompts
+import com.hermesvoice.R
 import com.hermesvoice.RecordingResult
 import com.hermesvoice.SettingsStore
 import com.hermesvoice.VoiceRecorder
@@ -57,6 +58,8 @@ class CarVoiceController(context: CarContext) {
     private val client = HermesClient(settings)
     private val recorder = VoiceRecorder()
     private val deviceActions = DeviceActions(appContext)
+    /** NOTE_CAR_MIC_SILENT: shown instead of [NOTE_NO_SPEECH] when the car-mic stream was silent. */
+    private val noteCarMicSilent: String = appContext.getString(R.string.car_note_car_mic_silent)
     private val carMicRecorder: CarMicRecorder? by lazy {
         // CarAudioRecord is car API 5+. Take the car's own microphone when the host offers one;
         // only fall back to the phone microphone (and its foreground-service rule) when it doesn't.
@@ -158,6 +161,7 @@ class CarVoiceController(context: CarContext) {
                 // microphone come in - and Android only gives a background app sound from it
                 // while the microphone foreground service is already running.
                 val carOutcome = carMicRecorder?.record()
+                val silentStream = carOutcome is CarMicOutcome.Result && carOutcome.silentStream
                 val result = if (carOutcome is CarMicOutcome.Result) {
                     carOutcome.result
                 } else if (!CarMicService.active) {
@@ -177,7 +181,9 @@ class CarVoiceController(context: CarContext) {
                         updateState {
                             it.copy(
                                 phase = CarPhase.IDLE,
-                                note = NOTE_NO_SPEECH,
+                                // A dead car-mic stream (e.g. the host fell back to a phone mic
+                                // that records silence) says so instead of blaming the driver.
+                                note = CarMicNotes.noSpeechNote(silentStream, NOTE_NO_SPEECH, noteCarMicSilent),
                             )
                         }
                     }

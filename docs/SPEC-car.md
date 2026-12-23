@@ -139,7 +139,11 @@ data class CarUiState(
     phase ERROR, hint `"Microphone permission needed — open Hermes Voice on your phone and allow the microphone."`, note "".
   - Cancel any active job; clear `replyText`/`actionText`/`note`; phase = LISTENING; launch job in scope:
     - `val result = recorder.record()`
-    - `NoSpeech` → IDLE, note `"Didn't hear anything — tap Talk and try again."`
+    - `NoSpeech` → IDLE, note `"Didn't hear anything — tap Talk and try again."` — or, when the
+      car-mic stream never carried sound (`CarMicOutcome.Result.silentStream`), the note
+      `car_note_car_mic_silent` "No sound from the car mic — check the host's microphone or its
+      car-audio settings, then try again." (`CarMicNotes.noSpeechNote`; see "Car mic timing &
+      diagnostics" below).
     - `Cancelled` → IDLE, note `""`
     - `Error(message)` → phase ERROR, note `message`
     - `Recorded(pcm)` → `phase = THINKING`; encode WAV (`WavEncoder.encode(pcm, VoiceRecorder.SAMPLE_RATE)` on `Dispatchers.Default`),
@@ -224,6 +228,37 @@ debug-harness tone hook (`CarPreviewActivity --ez fakemic true`). Tested on a te
 host the tile records from the car-mic pipe with the Car mic toggle **off**; with the unpatched host it
 falls back to the *Car mic off* hint. The real car microphone itself still needs a car test.
 
+### Car mic timing & diagnostics
+`CarMicRecorder` only (the phone `VoiceRecorder` is unchanged). Pure parts in `car/CarMicDiagnostics.kt`,
+tested by `CarMicDiagnosticsTest`.
+- **Decoding**: `Pcm16LeDecoder` turns the pipe's bytes into little-endian 16-bit samples and carries
+  an odd trailing byte to the next read (before, an odd read dropped a byte and shifted every later
+  sample).
+- **No-speech clock starts at the first sound**: `VoiceEndpointer` counts delivered audio, not wall
+  time, so a car that is slow to answer never ran it early; but leading silence (the car's mic or a
+  host fallback starting up) did count. Frames before the first one whose peak reaches
+  `CarMicStats.SILENT_PEAK` (100 of 32767) are dropped and not fed to the endpointer; from then on the
+  usual 6 s no-speech / 1.2 s end-of-speech / 15 s max rules apply.
+- **Wall-clock watchdog** (`CarMicWatch`, checked every 250 ms): no sound within 8 s of
+  `startRecording()` (`NO_SOUND`), bytes stopping for 3 s (`STALLED`), or 30 s overall
+  (`OVERALL_CAP`) end the recording via `CarAudioRecord.stopRecording()` — which also tells the host,
+  so its pipe closes and a read blocked on a car that sends nothing returns. Before this, a host that
+  never sent a byte kept *Listening…* forever, and Stop or a cancelled turn could not unblock it; the
+  watchdog now also unblocks the read for those. Outcome: speech already detected → `Recorded`,
+  otherwise `NoSpeech` (with `silentStream` when no frame reached the floor).
+- **Dead stream vs quiet cabin**: `CarMicStats` tracks the whole recording's peak; `NoSpeech` with a
+  peak below 100 is reported as `silentStream` and shows `car_note_car_mic_silent` instead of the
+  generic note. Digital silence is what Android hands a recorder that may not hear the microphone
+  (a background app without a microphone foreground-service type), and what a car mic path delivering
+  nothing looks like.
+- **Diagnostics**: one `Log.i("HermesVoice", …)` line per car recording, no audio content, e.g.
+  `car mic: NoSpeech, silent stream (no sound within 8000 ms); 8012 ms, bytes=256000, samples=128000,
+  firstByte=120 ms, peak=0, maxRms=0, speech=false, endpointer=none` — outcome, reason (`end of stream
+  before any byte`, `no bytes within 8000 ms`, `stream stalled…`, `host ended the stream`, `stopped`,
+  `read failed: …`, `CarAudioRecord.create failed`), duration, bytes, samples, time to first byte,
+  peak |sample|, max frame RMS, `speechDetected`, last endpointer decision. Read with
+  `adb logcat -s HermesVoice AareMic AareCarApp`.
+
 ## Implementation notes (deviations from the first draft of this spec)
 - `Talk`/`Stop` is a **Pane body action** (`Pane.Builder.addAction`), not in the ActionStrip:
   `PaneTemplate` validates the strip against `ACTIONS_CONSTRAINTS_SIMPLE` (max 1 custom title),
@@ -294,6 +329,41 @@ com.hermesvoice as USAGE_ASSISTANT), spoken phrase transcribed via Hermes STT, t
 
 Note: AARE, Gearslip and myCar all declare `android.car.permission.TEMPLATE_RENDERER`, so only one
 of them can be installed on a phone at a time (INSTALL_FAILED_DUPLICATE_PERMISSION).
+
+### AARE car microphone in a real car ("Didn't hear anything", real car, AARE 1.6.0 + Shizuku)
+Seen on a test phone (GrapheneOS) in a real car: voice button → tile listens → driver speaks →
+*Didn't hear anything*. The same flow works in AARE's Preview, but the Preview never uses a car mic:
+`CarPreviewActivity` builds `MicRouter({ null }, {})`, so it is always AARE's phone-mic path with AARE
+in the foreground. Read from AARE's source (read-only):
+- `MicRouter.open()` sends `MicrophoneChannel.openMic()` (MicrophoneRequest open, anc/ec off,
+  maxUnacked 2) **before** `voiceSession(true)` (VoiceSessionNotification START). Gearslip's `CarMic`
+  sends START first and documents that a 2024 car answered a bare MicrophoneRequest with status -7.
+  A non-zero MICROPHONE_RESPONSE makes `MicrophoneChannel` report not-open and drop all DATA, and
+  `MicRouter.onCarMicOpened(false)` logs `AareMic: car microphone refused, using the phone's` and
+  switches to the **phone's** microphone.
+- That phone-mic fallback is an `AudioRecord` in AARE's process, with AARE in the background. AARE's
+  `ProjectionService` asks for the microphone foreground-service type, but Android 14+ refuses it
+  when projection was started from the background (USB/Bluetooth); AARE then logs `no microphone
+  foreground type`. Without it Android hands AARE's recorder digital silence, so the app hears zeros
+  — `NoSpeech`. With the type, the phone mic (pocket/mount) may simply be too far away.
+- Ruled out for this symptom: AARE's own gate (`CarRuntime.openMicrophone`, "microphone refused, not
+  on screen") and a host with no mic both return no pipe → end-of-stream → *Car mic off* hint, not
+  *Didn't hear anything*; a slow car start can't end the old endpointer early (it counted delivered
+  audio, and `NoSpeech` needs 6 s of delivered audio); `downmixResample` is little-endian and only
+  runs for non-16 kHz/mono car configs. The head unit's `micSetup: false` rule matches that
+  car only; Gearslip sends the same SETUP to the car without trouble.
+
+The app cannot change AARE's request order. It now says *No sound from the car mic — check the
+host's microphone or its car-audio settings, then try again.* when the stream was silent, and logs a
+summary line (above). **What to check:**
+1. `adb logcat -s AareMic AareCarApp HermesVoice` during one attempt: `car microphone refused, using
+   the phone's` = the car refused (likely the order above → report upstream to AARE with the car
+   model); no such line + `peak=0` = the car's mic sends silence.
+2. AARE log `no microphone foreground type`: the phone-mic fallback is muted — open AARE on the phone
+   once before connecting, so its service starts from the foreground.
+3. Our line's `firstByte`, `bytes`, `peak`: `bytes=0` → nothing ever reached the pipe; `peak` < 100
+   → silent stream; `peak` in the hundreds with `speech=false` → a live but quiet mic (phone far away).
+4. AARE's *Car microphone for phone apps* (Shizuku) shares the same car mic and the same refusal.
 
 ## UI polish & live captions (v0.4.3)
 
