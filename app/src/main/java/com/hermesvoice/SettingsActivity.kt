@@ -4,11 +4,8 @@ import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -59,12 +56,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class SettingsActivity : ComponentActivity() {
+    /** Bumped on every resume so the screen re-reads state changed elsewhere (sign-in, Car mic). */
     private val resumeSeq = mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -75,24 +72,7 @@ class SettingsActivity : ComponentActivity() {
 
         setContent {
             HermesTheme {
-                val notifLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.RequestPermission(),
-                ) { _ -> }
-
-                LaunchedEffect(Unit) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        !settingsStore.askedNotificationPermission
-                    ) {
-                        settingsStore.askedNotificationPermission = true
-                        val granted = ContextCompat.checkSelfPermission(
-                            this@SettingsActivity,
-                            Manifest.permission.POST_NOTIFICATIONS,
-                        ) == PackageManager.PERMISSION_GRANTED
-                        if (!granted) {
-                            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                    }
-                }
+                RequestNotificationPermissionOnce(settingsStore)
 
                 SettingsScreen(
                     appContext = applicationContext,
@@ -103,10 +83,7 @@ class SettingsActivity : ComponentActivity() {
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                     },
                     onClose = { finish() },
-                    onOpenAppPermissions = {
-                        val uri = Uri.fromParts("package", packageName, null)
-                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri))
-                    },
+                    onOpenAppPermissions = { startActivity(appDetailsSettingsIntent()) },
                 )
             }
         }
@@ -118,15 +95,19 @@ class SettingsActivity : ComponentActivity() {
     }
 }
 
-private const val SETTINGS_LOG_TAG = "HermesVoice"
 private val ConnectedGreen = Color(0xFF7BE09C)
+private val WarningAmber = Color(0xFFFFB74D)
 
-private fun formatConnectedLabel(label: String): String {
+private enum class StatusKind { Success, Neutral, Error }
+
+private data class StatusMessage(val text: String, val kind: StatusKind)
+
+internal fun formatConnectedLabel(label: String): String {
     val trimmed = label.trim()
-    return if (trimmed.isNotBlank() && trimmed != "Connected") {
+    return if (trimmed.isNotBlank() && trimmed != HermesClient.DEFAULT_CONNECTION_LABEL) {
         "Connected as $trimmed"
     } else {
-        "Connected"
+        HermesClient.DEFAULT_CONNECTION_LABEL
     }
 }
 
@@ -144,7 +125,7 @@ private fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val authState by NativeAuthFlow.state.collectAsStateWithLifecycle()
 
-    var serverUrl by remember { mutableStateOf(settingsStore.baseUrl) }
+    var baseUrlInput by remember { mutableStateOf(settingsStore.baseUrl) }
     var speakReplies by remember { mutableStateOf(settingsStore.speakReplies) }
     var autoListen by remember { mutableStateOf(settingsStore.autoListen) }
 
@@ -152,32 +133,36 @@ private fun SettingsScreen(
     var accountLabel by remember { mutableStateOf(settingsStore.accountLabel) }
 
     var testing by remember { mutableStateOf(false) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
-    var isSuccess by remember { mutableStateOf(false) }
-    var isNeutralStatus by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<StatusMessage?>(null) }
 
     val connecting = authState is AuthFlowState.Waiting || authState is AuthFlowState.Exchanging
     val busy = connecting || testing
 
     var carMicOn by remember { mutableStateOf(CarMicService.active) }
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            try {
-                CarMicService.start(appContext)
-                carMicOn = true
-            } catch (e: Exception) {
-                isSuccess = false
-                isNeutralStatus = false
-                statusMessage = e.message ?: "Could not turn on Car mic"
-            }
-        }
+
+    fun showStatus(text: String, kind: StatusKind) {
+        status = StatusMessage(text, kind)
     }
 
     fun syncConnectionState() {
         isConnected = settingsStore.hasAuth
         accountLabel = settingsStore.accountLabel
+    }
+
+    // The microphone foreground service may only be started from here (app in the foreground).
+    fun startCarMic() {
+        try {
+            CarMicService.start(appContext)
+            carMicOn = true
+        } catch (e: Exception) {
+            showStatus(e.message ?: "Could not turn on Car mic", StatusKind.Error)
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) startCarMic()
     }
 
     LaunchedEffect(resumeSeq) {
@@ -187,64 +172,114 @@ private fun SettingsScreen(
 
     LaunchedEffect(authState) {
         when (val state = authState) {
-            AuthFlowState.Idle -> {
-                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Idle")
-            }
-
-            is AuthFlowState.Waiting -> {
-                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Waiting")
-            }
-
-            AuthFlowState.Exchanging -> {
-                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Exchanging")
-            }
-
+            AuthFlowState.Idle -> Log.i(LOG_TAG, "Settings: auth state -> Idle")
+            is AuthFlowState.Waiting -> Log.i(LOG_TAG, "Settings: auth state -> Waiting")
+            AuthFlowState.Exchanging -> Log.i(LOG_TAG, "Settings: auth state -> Exchanging")
             is AuthFlowState.Succeeded -> {
-                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Succeeded")
+                Log.i(LOG_TAG, "Settings: auth state -> Succeeded")
                 syncConnectionState()
-                isSuccess = true
-                isNeutralStatus = false
-                statusMessage = formatConnectedLabel(state.label)
+                showStatus(formatConnectedLabel(state.label), StatusKind.Success)
                 NativeAuthFlow.reset()
             }
-
             is AuthFlowState.Failed -> {
-                Log.i(SETTINGS_LOG_TAG, "Settings: auth state -> Failed (${state.message})")
+                Log.i(LOG_TAG, "Settings: auth state -> Failed (${state.message})")
                 syncConnectionState()
-                isSuccess = false
-                isNeutralStatus = false
-                statusMessage = state.message
+                showStatus(state.message, StatusKind.Error)
                 NativeAuthFlow.reset()
             }
         }
     }
 
+    /**
+     * Saves the form. Changing the base URL signs out (tokens belong to the old server).
+     * Returns false (and shows why) when the URL is rejected by the URL policy.
+     */
     fun persistSettings(requireValidUrl: Boolean): Boolean {
-        val rawUrl = serverUrl.trim()
+        val rawUrl = baseUrlInput.trim()
         val normalized = if (rawUrl.isEmpty() && !requireValidUrl) {
             ""
         } else {
             try {
                 ServerUrl.requireSecureUrl(rawUrl)
             } catch (e: IllegalArgumentException) {
-                isSuccess = false
-                isNeutralStatus = false
-                statusMessage = e.message ?: "Invalid server URL"
+                showStatus(e.message ?: "Invalid server URL", StatusKind.Error)
                 return false
             }
         }
 
-        val urlChanged = settingsStore.baseUrl != normalized
-        if (urlChanged) {
+        if (settingsStore.baseUrl != normalized) {
             settingsStore.clearAuth()
         }
-
         settingsStore.baseUrl = normalized
         settingsStore.speakReplies = speakReplies
         settingsStore.autoListen = autoListen
-        serverUrl = normalized
+        baseUrlInput = normalized
         syncConnectionState()
         return true
+    }
+
+    fun connect() {
+        Log.i(LOG_TAG, "Settings: Connect tapped")
+        if (!persistSettings(requireValidUrl = true)) return
+        status = null
+        val authorizeUrl = try {
+            NativeAuthFlow.begin(appContext, settingsStore.baseUrl)
+        } catch (e: Exception) {
+            showStatus(e.message ?: "Sign-in failed", StatusKind.Error)
+            return
+        }
+        try {
+            onOpenBrowser(authorizeUrl)
+        } catch (_: ActivityNotFoundException) {
+            NativeAuthFlow.cancel(appContext)
+            showStatus("No browser app found to open sign-in", StatusKind.Error)
+        }
+    }
+
+    fun disconnect() {
+        NativeAuthFlow.cancel(appContext)
+        settingsStore.clearAuth()
+        syncConnectionState()
+        showStatus("Not connected", StatusKind.Neutral)
+    }
+
+    fun cancelSignIn() {
+        Log.i(LOG_TAG, "Settings: Cancel sign-in tapped")
+        NativeAuthFlow.cancel(appContext)
+        showStatus("Sign-in cancelled", StatusKind.Neutral)
+    }
+
+    fun testConnection() {
+        if (!persistSettings(requireValidUrl = true)) return
+        if (!settingsStore.hasAuth) return
+        testing = true
+        showStatus("Testing connection…", StatusKind.Neutral)
+        scope.launch {
+            try {
+                hermesClient.testConnection()
+                syncConnectionState()
+                showStatus(formatConnectedLabel(accountLabel), StatusKind.Success)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                syncConnectionState()
+                showStatus(e.message ?: "Connection failed", StatusKind.Error)
+            } finally {
+                testing = false
+            }
+        }
+    }
+
+    fun onCarMicToggled(want: Boolean) {
+        when {
+            !want -> {
+                CarMicService.stop(appContext)
+                carMicOn = false
+            }
+            !appContext.hasPermission(Manifest.permission.RECORD_AUDIO) ->
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            else -> startCarMic()
+        }
     }
 
     Scaffold(
@@ -278,307 +313,45 @@ private fun SettingsScreen(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            val showPublicHttpError = ServerUrl.isInsecurePublicHttpUrl(serverUrl)
-            val showPrivateHttpWarning = ServerUrl.isPrivateHttpUrl(serverUrl)
-            OutlinedTextField(
-                value = serverUrl,
-                onValueChange = { serverUrl = it },
-                label = { Text("Server URL") },
-                placeholder = { Text("https://your-machine.tailnet.ts.net") },
-                supportingText = {
-                    when {
-                        showPublicHttpError -> {
-                            Text(
-                                text = "Plain http:// is only allowed for private LAN addresses — use https:// instead.",
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        }
-                        showPrivateHttpWarning -> {
-                            Text(
-                                text = "Unencrypted http:// — your sign-in token is sent in clear text on your LAN. Prefer https:// (e.g. Tailscale Serve).",
-                                color = Color(0xFFFFB74D),
-                            )
-                        }
-                        else -> {
-                            Text("Use https:// (e.g. Tailscale Serve). Plain http:// is accepted only for private LAN IPs.")
-                        }
-                    }
-                },
-                singleLine = true,
+            BaseUrlField(
+                value = baseUrlInput,
+                onValueChange = { baseUrlInput = it },
                 enabled = !busy,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                modifier = Modifier.fillMaxWidth(),
             )
 
-            // Connection section
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    if (isConnected) {
-                        Text(
-                            text = formatConnectedLabel(accountLabel),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = ConnectedGreen,
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(
-                            onClick = {
-                                NativeAuthFlow.cancel(appContext)
-                                settingsStore.clearAuth()
-                                syncConnectionState()
-                                isSuccess = false
-                                isNeutralStatus = true
-                                statusMessage = "Not connected"
-                            },
-                            enabled = !busy,
-                        ) {
-                            Text("Disconnect")
-                        }
-                    } else {
-                        Text(
-                            text = "Not connected",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+            ConnectionSection(
+                isConnected = isConnected,
+                accountLabel = accountLabel,
+                connecting = connecting,
+                waitingForBrowser = authState is AuthFlowState.Waiting,
+                testing = testing,
+                busy = busy,
+                onConnect = ::connect,
+                onDisconnect = ::disconnect,
+                onCancelSignIn = ::cancelSignIn,
+                onTestConnection = ::testConnection,
+            )
 
-                Button(
-                    onClick = {
-                        Log.i(SETTINGS_LOG_TAG, "Settings: Connect tapped")
-                        if (!persistSettings(requireValidUrl = true)) return@Button
-                        statusMessage = null
-                        val authorizeUrl = try {
-                            NativeAuthFlow.begin(appContext, settingsStore.baseUrl)
-                        } catch (e: Exception) {
-                            isSuccess = false
-                            isNeutralStatus = false
-                            statusMessage = e.message ?: "Sign-in failed"
-                            return@Button
-                        }
-                        try {
-                            onOpenBrowser(authorizeUrl)
-                        } catch (_: ActivityNotFoundException) {
-                            NativeAuthFlow.cancel(appContext)
-                            isSuccess = false
-                            isNeutralStatus = false
-                            statusMessage = "No browser app found to open sign-in"
-                        }
-                    },
-                    enabled = !busy,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    if (connecting) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                    }
-                    Text(if (isConnected) "Reconnect" else "Connect")
-                }
+            SignInStatus(authState = authState, status = status)
 
-                if (authState is AuthFlowState.Waiting) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                    ) {
-                        TextButton(
-                            onClick = {
-                                Log.i(SETTINGS_LOG_TAG, "Settings: Cancel sign-in tapped")
-                                NativeAuthFlow.cancel(appContext)
-                                isSuccess = false
-                                isNeutralStatus = true
-                                statusMessage = "Sign-in cancelled"
-                            },
-                        ) {
-                            Text("Cancel sign-in")
-                        }
-                    }
-                }
-
-                if (isConnected) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                    ) {
-                        TextButton(
-                            onClick = {
-                                if (!persistSettings(requireValidUrl = true)) return@TextButton
-                                if (!settingsStore.hasAuth) return@TextButton
-                                testing = true
-                                isSuccess = false
-                                isNeutralStatus = true
-                                statusMessage = "Testing connection…"
-                                scope.launch {
-                                    try {
-                                        hermesClient.testConnection()
-                                        syncConnectionState()
-                                        isSuccess = true
-                                        isNeutralStatus = false
-                                        statusMessage = formatConnectedLabel(accountLabel)
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        syncConnectionState()
-                                        isSuccess = false
-                                        isNeutralStatus = false
-                                        statusMessage = e.message ?: "Connection failed"
-                                    } finally {
-                                        testing = false
-                                    }
-                                }
-                            },
-                            enabled = !busy,
-                        ) {
-                            if (testing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 2.dp,
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                            }
-                            Text("Test connection")
-                        }
-                    }
-                }
-            }
-
-            when (authState) {
-                is AuthFlowState.Waiting -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = "Waiting for sign-in in your browser…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = "Your browser will return to Hermes Voice automatically. Keep the app in the background until it finishes.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-
-                AuthFlowState.Exchanging -> {
-                    Text(
-                        text = "Signing in…",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                else -> {
-                    if (statusMessage != null) {
-                        Text(
-                            text = statusMessage!!,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = when {
-                                isSuccess -> ConnectedGreen
-                                isNeutralStatus -> MaterialTheme.colorScheme.onSurfaceVariant
-                                else -> MaterialTheme.colorScheme.error
-                            },
-                        )
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Speak replies",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                    Text(
-                        text = "Read Hermes replies aloud with TTS",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = speakReplies,
-                    onCheckedChange = { speakReplies = it },
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Listen automatically",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                    Text(
-                        text = "Start recording when opened via the assistant gesture",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = autoListen,
-                    onCheckedChange = { autoListen = it },
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Car mic",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                    Text(
-                        text = "Let the Hermes car screen listen with this phone's microphone. Turn on before driving — a notification stays until you stop it.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = carMicOn,
-                    onCheckedChange = { want ->
-                        if (!want) {
-                            CarMicService.stop(appContext)
-                            carMicOn = false
-                        } else if (
-                            ContextCompat.checkSelfPermission(
-                                appContext,
-                                Manifest.permission.RECORD_AUDIO,
-                            ) != PackageManager.PERMISSION_GRANTED
-                        ) {
-                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        } else {
-                            try {
-                                CarMicService.start(appContext)
-                                carMicOn = true
-                            } catch (e: Exception) {
-                                isSuccess = false
-                                isNeutralStatus = false
-                                statusMessage = e.message ?: "Could not turn on Car mic"
-                            }
-                        }
-                    },
-                )
-            }
+            SwitchRow(
+                title = "Speak replies",
+                subtitle = "Read Hermes replies aloud with TTS",
+                checked = speakReplies,
+                onCheckedChange = { speakReplies = it },
+            )
+            SwitchRow(
+                title = "Listen automatically",
+                subtitle = "Start recording when opened via the assistant gesture",
+                checked = autoListen,
+                onCheckedChange = { autoListen = it },
+            )
+            SwitchRow(
+                title = "Car mic",
+                subtitle = "Let the Hermes car screen listen with this phone's microphone. Turn on before driving — a notification stays until you stop it.",
+                checked = carMicOn,
+                onCheckedChange = ::onCarMicToggled,
+            )
 
             Spacer(modifier = Modifier.height(4.dp))
 
@@ -601,9 +374,7 @@ private fun SettingsScreen(
                 OutlinedButton(
                     onClick = {
                         settingsStore.clearSession()
-                        isSuccess = true
-                        isNeutralStatus = false
-                        statusMessage = "Started a new conversation"
+                        showStatus("Started a new conversation", StatusKind.Success)
                     },
                     enabled = !busy,
                     modifier = Modifier.weight(1f),
@@ -628,5 +399,207 @@ private fun SettingsScreen(
                 }
             }
         }
+    }
+}
+
+/** Base URL input with live feedback from the URL policy (https, or http only on private LAN). */
+@Composable
+private fun BaseUrlField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    enabled: Boolean,
+) {
+    val showPublicHttpError = ServerUrl.isInsecurePublicHttpUrl(value)
+    val showPrivateHttpWarning = ServerUrl.isPrivateHttpUrl(value)
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text("Server URL") },
+        placeholder = { Text("https://your-machine.tailnet.ts.net") },
+        supportingText = {
+            when {
+                showPublicHttpError -> Text(
+                    text = "Plain http:// is only allowed for private LAN addresses — use https:// instead.",
+                    color = MaterialTheme.colorScheme.error,
+                )
+                showPrivateHttpWarning -> Text(
+                    text = "Unencrypted http:// — your sign-in token is sent in clear text on your LAN. Prefer https:// (e.g. Tailscale Serve).",
+                    color = WarningAmber,
+                )
+                else -> Text("Use https:// (e.g. Tailscale Serve). Plain http:// is accepted only for private LAN IPs.")
+            }
+        },
+        singleLine = true,
+        enabled = enabled,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+/** Account line with Disconnect, Connect/Reconnect, Cancel sign-in and Test connection. */
+@Composable
+private fun ConnectionSection(
+    isConnected: Boolean,
+    accountLabel: String,
+    connecting: Boolean,
+    waitingForBrowser: Boolean,
+    testing: Boolean,
+    busy: Boolean,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit,
+    onCancelSignIn: () -> Unit,
+    onTestConnection: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            if (isConnected) {
+                Text(
+                    text = formatConnectedLabel(accountLabel),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = ConnectedGreen,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onDisconnect, enabled = !busy) {
+                    Text("Disconnect")
+                }
+            } else {
+                Text(
+                    text = "Not connected",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        Button(
+            onClick = onConnect,
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            if (connecting) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            }
+            Text(if (isConnected) "Reconnect" else "Connect")
+        }
+
+        // Cancel stays enabled while busy: it is the way out of a stuck browser sign-in.
+        if (waitingForBrowser) {
+            EndAlignedRow {
+                TextButton(onClick = onCancelSignIn) {
+                    Text("Cancel sign-in")
+                }
+            }
+        }
+
+        if (isConnected) {
+            EndAlignedRow {
+                TextButton(onClick = onTestConnection, enabled = !busy) {
+                    if (testing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    Text("Test connection")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EndAlignedRow(content: @Composable () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End,
+    ) {
+        content()
+    }
+}
+
+/** Sign-in progress while the flow runs, otherwise the last status message. */
+@Composable
+private fun SignInStatus(authState: AuthFlowState, status: StatusMessage?) {
+    when (authState) {
+        is AuthFlowState.Waiting -> {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "Waiting for sign-in in your browser…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "Your browser will return to Hermes Voice automatically. Keep the app in the background until it finishes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        AuthFlowState.Exchanging -> {
+            Text(
+                text = "Signing in…",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        else -> {
+            if (status != null) {
+                Text(
+                    text = status.text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = when (status.kind) {
+                        StatusKind.Success -> ConnectedGreen
+                        StatusKind.Neutral -> MaterialTheme.colorScheme.onSurfaceVariant
+                        StatusKind.Error -> MaterialTheme.colorScheme.error
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+        )
     }
 }

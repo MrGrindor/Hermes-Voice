@@ -58,20 +58,17 @@ class CarMicService : Service() {
     }
 
     private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java) ?: return
-            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
-                manager.createNotificationChannel(
-                    NotificationChannel(
-                        CHANNEL_ID,
-                        "Car microphone",
-                        NotificationManager.IMPORTANCE_LOW,
-                    ).apply {
-                        description = "Shown while the Hermes car screen may use the microphone"
-                    }
-                )
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_ID,
+                "Car microphone",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Shown while the Hermes car screen may use the microphone"
             }
-        }
+        )
     }
 
     private fun buildNotification(): Notification {

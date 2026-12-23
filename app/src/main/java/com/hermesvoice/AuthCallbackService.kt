@@ -43,7 +43,7 @@ class AuthCallbackService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Log.w(TAG, "AuthCallbackService reached foreground service timeout")
+        Log.w(LOG_TAG, "AuthCallbackService reached foreground service timeout")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(startId)
     }
@@ -52,7 +52,7 @@ class AuthCallbackService : Service() {
         try {
             ensureWaitingChannel()
         } catch (e: SecurityException) {
-            Log.w(TAG, "Failed to create waiting auth notification channel: ${e.message}")
+            Log.w(LOG_TAG, "Failed to create waiting auth notification channel: ${e.message}")
         }
         try {
             NotificationManagerCompat.from(this).cancel(NOTIF_RESULT)
@@ -71,7 +71,7 @@ class AuthCallbackService : Service() {
                 startForeground(NOTIF_WAITING, notification)
             }
         } catch (e: SecurityException) {
-            Log.w(TAG, "Unable to start foreground auth service: ${e.message}")
+            Log.w(LOG_TAG, "Unable to start foreground auth service: ${e.message}")
             stopSelf()
         }
     }
@@ -93,7 +93,7 @@ class AuthCallbackService : Service() {
         try {
             ensureResultChannel()
             val trimmed = label?.trim().orEmpty()
-            val text = if (trimmed.isNotEmpty() && trimmed != "Connected") {
+            val text = if (trimmed.isNotEmpty() && trimmed != HermesClient.DEFAULT_CONNECTION_LABEL) {
                 "Signed in as $trimmed"
             } else {
                 "Signed in — tap to return to Hermes Voice"
@@ -103,6 +103,7 @@ class AuthCallbackService : Service() {
                 .setContentTitle("Hermes Voice")
                 .setContentText("Sign-in updated")
                 .build()
+            // The account label (e.g. email) only shows on the private version, not the lock screen.
             val notification = NotificationCompat.Builder(this, CHANNEL_RESULT)
                 .setSmallIcon(R.drawable.ic_stat_voice)
                 .setContentTitle("Hermes Voice")
@@ -114,7 +115,7 @@ class AuthCallbackService : Service() {
                 .build()
             NotificationManagerCompat.from(this).notify(NOTIF_RESULT, notification)
         } catch (e: SecurityException) {
-            Log.w(TAG, "Unable to post sign-in result notification: ${e.message}")
+            Log.w(LOG_TAG, "Unable to post sign-in result notification: ${e.message}")
         }
     }
 
@@ -155,8 +156,6 @@ class AuthCallbackService : Service() {
     }
 
     companion object {
-        private const val TAG = "HermesVoice"
-
         const val ACTION_START = "com.hermesvoice.action.AUTH_CALLBACK_START"
         const val ACTION_FINISH = "com.hermesvoice.action.AUTH_CALLBACK_FINISH"
         const val EXTRA_SUCCESS = "success"
@@ -176,9 +175,9 @@ class AuthCallbackService : Service() {
             try {
                 ContextCompat.startForegroundService(appContext, intent)
             } catch (e: IllegalStateException) {
-                Log.w(TAG, "Unable to start AuthCallbackService: ${e.message}")
+                Log.w(LOG_TAG, "Unable to start AuthCallbackService: ${e.message}")
             } catch (e: SecurityException) {
-                Log.w(TAG, "Unable to start AuthCallbackService: ${e.message}")
+                Log.w(LOG_TAG, "Unable to start AuthCallbackService: ${e.message}")
             }
         }
 
@@ -191,7 +190,7 @@ class AuthCallbackService : Service() {
             try {
                 appContext.startService(intent)
             } catch (e: IllegalStateException) {
-                Log.w(TAG, "AuthCallbackService not running on finish: ${e.message}")
+                Log.w(LOG_TAG, "AuthCallbackService not running on finish: ${e.message}")
             }
         }
 

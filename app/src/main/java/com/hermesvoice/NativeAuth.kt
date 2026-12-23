@@ -7,6 +7,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.BufferedInputStream
+import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -156,6 +157,11 @@ object NativeAuthUrls {
         URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
 }
 
+/**
+ * One-shot HTTP server on 127.0.0.1 that receives the OAuth redirect to `/callback`.
+ * Requests are read with hard size limits, workers and connections are capped, and the state is
+ * checked in constant time before anything else in the request is trusted.
+ */
 class CallbackServer {
     private val lock = Any()
     private val closed = AtomicBoolean(false)
@@ -206,6 +212,23 @@ class CallbackServer {
         }
     }
 
+    fun close() {
+        closed.set(true)
+        val sock: ServerSocket?
+        val deferred: CompletableDeferred<CallbackResult>?
+        synchronized(lock) {
+            sock = serverSocket
+            serverSocket = null
+            deferred = activeDeferred
+            activeDeferred = null
+        }
+        sock?.let(::closeQuietly)
+        val clients = activeClients.toList()
+        activeClients.clear()
+        clients.forEach(::closeQuietly)
+        deferred?.completeExceptionally(CancellationException("Callback server closed"))
+    }
+
     private fun acceptLoop(
         sock: ServerSocket,
         expectedState: String,
@@ -220,47 +243,17 @@ class CallbackServer {
                 return
             }
 
-            try {
-                sock.soTimeout = remainingMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt().coerceAtLeast(1)
-            } catch (e: SocketException) {
-                if (!resultDeferred.isCompleted) {
-                    if (closed.get()) {
-                        resultDeferred.completeExceptionally(CancellationException("Callback server closed", e))
-                    } else {
-                        resultDeferred.completeExceptionally(
-                            HermesException("Callback listener failed: ${e.message ?: "socket error"}", e),
-                        )
-                    }
-                }
-                return
-            }
-
             val client = try {
+                sock.soTimeout = remainingMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt().coerceAtLeast(1)
                 sock.accept()
             } catch (_: SocketTimeoutException) {
                 resultDeferred.completeExceptionally(AuthTimeoutException())
                 return
             } catch (e: SocketException) {
-                if (!resultDeferred.isCompleted) {
-                    if (closed.get()) {
-                        resultDeferred.completeExceptionally(CancellationException("Callback server closed", e))
-                    } else {
-                        resultDeferred.completeExceptionally(
-                            HermesException("Callback listener failed: ${e.message ?: "socket error"}", e),
-                        )
-                    }
-                }
+                failListener(resultDeferred, e, "socket error")
                 return
             } catch (e: IOException) {
-                if (!resultDeferred.isCompleted) {
-                    if (closed.get()) {
-                        resultDeferred.completeExceptionally(CancellationException("Callback server closed", e))
-                    } else {
-                        resultDeferred.completeExceptionally(
-                            HermesException("Callback listener failed: ${e.message ?: "I/O error"}", e),
-                        )
-                    }
-                }
+                failListener(resultDeferred, e, "I/O error")
                 return
             }
 
@@ -280,9 +273,7 @@ class CallbackServer {
 
             activeClients.add(client)
             if (closed.get() || resultDeferred.isCompleted) {
-                activeClients.remove(client)
-                workerSlots.release()
-                closeQuietly(client)
+                releaseClient(client)
                 return
             }
 
@@ -295,9 +286,99 @@ class CallbackServer {
                     }
                 }
             } catch (_: Throwable) {
-                activeClients.remove(client)
-                workerSlots.release()
-                closeQuietly(client)
+                releaseClient(client)
+            }
+        }
+    }
+
+    /** Ends the wait with a listener error, or as a cancellation if [close] caused it. */
+    private fun failListener(
+        resultDeferred: CompletableDeferred<CallbackResult>,
+        e: IOException,
+        fallbackDetail: String,
+    ) {
+        if (resultDeferred.isCompleted) return
+        if (closed.get()) {
+            resultDeferred.completeExceptionally(CancellationException("Callback server closed", e))
+        } else {
+            resultDeferred.completeExceptionally(
+                HermesException("Callback listener failed: ${e.message ?: fallbackDetail}", e),
+            )
+        }
+    }
+
+    /** Undoes [acceptLoop]'s bookkeeping for a client that never got a worker thread. */
+    private fun releaseClient(client: Socket) {
+        activeClients.remove(client)
+        workerSlots.release()
+        closeQuietly(client)
+    }
+
+    private fun handleClient(
+        client: Socket,
+        expectedState: String,
+        resultDeferred: CompletableDeferred<CallbackResult>,
+        deadlineNs: Long,
+    ) {
+        var completedResult: CallbackResult? = null
+        try {
+            client.use { conn ->
+                val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+                conn.soTimeout = remainingMs.coerceAtMost(CLIENT_READ_TIMEOUT_MS).toInt().coerceAtLeast(1)
+                val out = conn.getOutputStream()
+                completedResult = serveRequest(conn.getInputStream(), out, expectedState)
+            }
+        } catch (_: Throwable) {
+            // Worker threads must not crash if the socket is closed concurrently.
+        } finally {
+            activeClients.remove(client)
+        }
+
+        val result = completedResult
+        if (result != null && resultDeferred.complete(result)) {
+            close()
+        }
+    }
+
+    /**
+     * Reads one request and answers it. Returns the callback result that ends the sign-in wait
+     * (an authenticated code or OAuth error), or null when the request must be ignored.
+     */
+    private fun serveRequest(input: InputStream, out: OutputStream, expectedState: String): CallbackResult? {
+        val requestLine = when (val read = readBoundedRequestLine(input)) {
+            RequestReadResult.Empty -> return null
+            RequestReadResult.TooLarge -> {
+                respondQuietly(out, "400 Bad Request", CONTENT_TYPE_TEXT, "Request too large")
+                return null
+            }
+            is RequestReadResult.Line -> read.requestLine
+        }
+
+        val parsed = CallbackParser.parse(requestLine)
+        if (parsed == null) {
+            respondQuietly(out, "404 Not Found", CONTENT_TYPE_TEXT, "Not found")
+            return null
+        }
+
+        // Validate state in constant time BEFORE inspecting error or code so an unauthenticated
+        // local caller cannot spoof errors or abort an in-progress sign-in.
+        if (!constantTimeEquals(parsed.state, expectedState)) {
+            respondQuietly(out, "400 Bad Request", CONTENT_TYPE_HTML, INVALID_STATE_HTML)
+            return null
+        }
+
+        return when {
+            !parsed.error.isNullOrBlank() -> {
+                respondQuietly(out, "200 OK", CONTENT_TYPE_HTML, ERROR_HTML)
+                parsed
+            }
+            parsed.code.isNullOrBlank() -> {
+                respondQuietly(out, "400 Bad Request", CONTENT_TYPE_HTML, MISSING_CODE_HTML)
+                null
+            }
+            else -> {
+                respondQuietly(out, "200 OK", CONTENT_TYPE_HTML, SUCCESS_HTML)
+                parsed
             }
         }
     }
@@ -308,6 +389,7 @@ class CallbackServer {
         data object TooLarge : RequestReadResult
     }
 
+    /** Reads the request line (max [MAX_LINE_BYTES]) and drains headers (max [MAX_HEADER_BYTES] total). */
     private fun readBoundedRequestLine(input: InputStream): RequestReadResult {
         val bis = BufferedInputStream(input, MAX_LINE_BYTES)
         val lineBytes = ByteArray(MAX_LINE_BYTES)
@@ -349,181 +431,59 @@ class CallbackServer {
             return RequestReadResult.Empty
         }
 
-        // Drain request headers (bounded to MAX_HEADER_BYTES total) so the browser does not see a TCP RST.
         if (sawLineEnd) {
-            var headerLineLen = 0
-            try {
-                while (totalBytes < MAX_HEADER_BYTES) {
-                    val b = bis.read()
-                    if (b == -1) break
-                    totalBytes++
-                    if (b == '\n'.code) {
-                        if (headerLineLen == 0) break
-                        headerLineLen = 0
-                    } else if (b != '\r'.code) {
-                        headerLineLen++
-                        if (headerLineLen > MAX_LINE_BYTES) break
-                    }
-                }
-            } catch (_: IOException) {
-            }
+            drainHeaders(bis, totalBytes)
         }
-
         return RequestReadResult.Line(requestLine)
     }
 
-    private fun handleClient(
-        client: Socket,
-        expectedState: String,
-        resultDeferred: CompletableDeferred<CallbackResult>,
-        deadlineNs: Long,
-    ) {
-        var completedResult: CallbackResult? = null
+    /** Consumes the header block (bounded) so the browser does not see a TCP RST on close. */
+    private fun drainHeaders(bis: BufferedInputStream, alreadyRead: Int) {
+        var totalBytes = alreadyRead
+        var headerLineLen = 0
         try {
-            client.use { conn ->
-                val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
-                conn.soTimeout = remainingMs.coerceAtMost(CLIENT_READ_TIMEOUT_MS).toInt().coerceAtLeast(1)
-
-                val out = conn.getOutputStream()
-                val requestLine = when (val read = readBoundedRequestLine(conn.getInputStream())) {
-                    RequestReadResult.Empty -> return
-                    RequestReadResult.TooLarge -> {
-                        try {
-                            writeHttpResponse(
-                                out = out,
-                                status = "400 Bad Request",
-                                contentType = "text/plain; charset=utf-8",
-                                body = "Request too large",
-                            )
-                        } catch (_: IOException) {
-                        }
-                        return
-                    }
-                    is RequestReadResult.Line -> read.requestLine
-                }
-
-                val parsed = CallbackParser.parse(requestLine)
-                if (parsed == null) {
-                    try {
-                        writeHttpResponse(
-                            out = out,
-                            status = "404 Not Found",
-                            contentType = "text/plain; charset=utf-8",
-                            body = "Not found",
-                        )
-                    } catch (_: IOException) {
-                    }
-                    return
-                }
-
-                // Validate state in constant time BEFORE inspecting error or code so an unauthenticated
-                // local caller cannot spoof errors or abort an in-progress sign-in.
-                if (!constantTimeEquals(parsed.state, expectedState)) {
-                    try {
-                        writeHttpResponse(
-                            out = out,
-                            status = "400 Bad Request",
-                            contentType = "text/html; charset=utf-8",
-                            body = INVALID_STATE_HTML,
-                        )
-                    } catch (_: IOException) {
-                    }
-                    return
-                }
-
-                if (!parsed.error.isNullOrBlank()) {
-                    try {
-                        writeHttpResponse(
-                            out = out,
-                            status = "200 OK",
-                            contentType = "text/html; charset=utf-8",
-                            body = ERROR_HTML,
-                        )
-                    } catch (_: IOException) {
-                    }
-                    completedResult = parsed
-                } else if (parsed.code.isNullOrBlank()) {
-                    try {
-                        writeHttpResponse(
-                            out = out,
-                            status = "400 Bad Request",
-                            contentType = "text/html; charset=utf-8",
-                            body = MISSING_CODE_HTML,
-                        )
-                    } catch (_: IOException) {
-                    }
-                    return
-                } else {
-                    try {
-                        writeHttpResponse(
-                            out = out,
-                            status = "200 OK",
-                            contentType = "text/html; charset=utf-8",
-                            body = SUCCESS_HTML,
-                        )
-                    } catch (_: IOException) {
-                    }
-                    completedResult = parsed
+            while (totalBytes < MAX_HEADER_BYTES) {
+                val b = bis.read()
+                if (b == -1) break
+                totalBytes++
+                if (b == '\n'.code) {
+                    if (headerLineLen == 0) break
+                    headerLineLen = 0
+                } else if (b != '\r'.code) {
+                    headerLineLen++
+                    if (headerLineLen > MAX_LINE_BYTES) break
                 }
             }
-        } catch (_: Throwable) {
-            // Worker threads must not crash if the socket is closed concurrently.
-        } finally {
-            activeClients.remove(client)
-        }
-
-        val result = completedResult
-        if (result != null && resultDeferred.complete(result)) {
-            close()
-        }
-    }
-
-    private fun closeQuietly(socket: Socket) {
-        try {
-            socket.close()
         } catch (_: IOException) {
+            // Best effort: the response is still written.
         }
     }
 
-    fun close() {
-        closed.set(true)
-        val sock: ServerSocket?
-        val deferred: CompletableDeferred<CallbackResult>?
-        synchronized(lock) {
-            sock = serverSocket
-            serverSocket = null
-            deferred = activeDeferred
-            activeDeferred = null
-        }
-        try {
-            sock?.close()
-        } catch (_: IOException) {
-        }
-        val clients = activeClients.toList()
-        activeClients.clear()
-        for (client in clients) {
-            try {
-                client.close()
-            } catch (_: IOException) {
-            }
-        }
-        deferred?.completeExceptionally(CancellationException("Callback server closed"))
-    }
-
-    private fun writeHttpResponse(
+    /** Writes a complete `Connection: close` response; the browser may already have gone away. */
+    private fun respondQuietly(
         out: OutputStream,
         status: String,
         contentType: String,
         body: String,
     ) {
-        val bodyBytes = body.toByteArray(Charsets.UTF_8)
-        val header = "HTTP/1.1 $status\r\n" +
-            "Content-Type: $contentType\r\n" +
-            "Content-Length: ${bodyBytes.size}\r\n" +
-            "Connection: close\r\n\r\n"
-        out.write(header.toByteArray(Charsets.ISO_8859_1))
-        out.write(bodyBytes)
-        out.flush()
+        try {
+            val bodyBytes = body.toByteArray(Charsets.UTF_8)
+            val header = "HTTP/1.1 $status\r\n" +
+                "Content-Type: $contentType\r\n" +
+                "Content-Length: ${bodyBytes.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(header.toByteArray(Charsets.ISO_8859_1))
+            out.write(bodyBytes)
+            out.flush()
+        } catch (_: IOException) {
+        }
+    }
+
+    private fun closeQuietly(closeable: Closeable) {
+        try {
+            closeable.close()
+        } catch (_: IOException) {
+        }
     }
 
     companion object {
@@ -533,40 +493,34 @@ class CallbackServer {
         private const val MAX_CONCURRENT_WORKERS = 8
         private const val MAX_ACCEPTED_CONNECTIONS = 256
 
-        private const val SUCCESS_HTML =
-            "<!doctype html><html><head><meta charset=\"utf-8\">" +
-                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
-                "<title>Hermes Voice</title></head>" +
-                "<body style=\"font-family:sans-serif;padding:24px;max-width:480px;margin:0 auto\">" +
-                "<h1>Signed in</h1>" +
-                "<p>Signed in — you can close this tab. Hermes Voice will finish connecting automatically.</p>" +
-                "</body></html>"
+        private const val CONTENT_TYPE_TEXT = "text/plain; charset=utf-8"
+        private const val CONTENT_TYPE_HTML = "text/html; charset=utf-8"
 
-        private const val ERROR_HTML =
-            "<!doctype html><html><head><meta charset=\"utf-8\">" +
-                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
-                "<title>Hermes Voice</title></head>" +
-                "<body style=\"font-family:sans-serif;padding:24px;max-width:480px;margin:0 auto\">" +
-                "<h1>Sign-in did not complete</h1>" +
-                "<p>Sign-in did not complete — you can close this tab and return to Hermes Voice.</p>" +
-                "</body></html>"
+        private val SUCCESS_HTML = htmlPage(
+            heading = "Signed in",
+            message = "Signed in — you can close this tab. Hermes Voice will finish connecting automatically.",
+        )
+        private val ERROR_HTML = htmlPage(
+            heading = "Sign-in did not complete",
+            message = "Sign-in did not complete — you can close this tab and return to Hermes Voice.",
+        )
+        private val INVALID_STATE_HTML = htmlPage(
+            heading = "Invalid sign-in state",
+            message = "Invalid sign-in state.",
+        )
+        private val MISSING_CODE_HTML = htmlPage(
+            heading = "Missing authorization code",
+            message = "Missing authorization code.",
+        )
 
-        private const val INVALID_STATE_HTML =
+        /** Static page; [heading] and [message] are constants, never request data. */
+        private fun htmlPage(heading: String, message: String): String =
             "<!doctype html><html><head><meta charset=\"utf-8\">" +
                 "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
                 "<title>Hermes Voice</title></head>" +
                 "<body style=\"font-family:sans-serif;padding:24px;max-width:480px;margin:0 auto\">" +
-                "<h1>Invalid sign-in state</h1>" +
-                "<p>Invalid sign-in state.</p>" +
-                "</body></html>"
-
-        private const val MISSING_CODE_HTML =
-            "<!doctype html><html><head><meta charset=\"utf-8\">" +
-                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
-                "<title>Hermes Voice</title></head>" +
-                "<body style=\"font-family:sans-serif;padding:24px;max-width:480px;margin:0 auto\">" +
-                "<h1>Missing authorization code</h1>" +
-                "<p>Missing authorization code.</p>" +
+                "<h1>$heading</h1>" +
+                "<p>$message</p>" +
                 "</body></html>"
     }
 }

@@ -3,9 +3,14 @@ package com.hermesvoice
 import android.content.Context
 import android.content.SharedPreferences
 import java.net.URI
+import kotlin.properties.ReadWriteProperty
+import kotlin.reflect.KProperty
 
 /**
  * Pure URL normalization and WebSocket derivation helpers (no Android framework types).
+ *
+ * Security policy: public servers must use https://. Plain http:// is accepted only for
+ * loopback / private LAN hosts (see [isPrivateHost]), since the bearer token travels with it.
  */
 object ServerUrl {
     fun normalizeBaseUrl(raw: String): String {
@@ -41,11 +46,7 @@ object ServerUrl {
     fun requireSecureUrl(raw: String): String {
         val normalized = normalizeBaseUrl(raw)
         if (normalized.startsWith("http://")) {
-            val host = try {
-                URI(normalized).host
-            } catch (_: Exception) {
-                null
-            }.orEmpty()
+            val host = hostOrNull(normalized).orEmpty()
             if (!isPrivateHost(host)) {
                 throw IllegalArgumentException(
                     "Plain http:// is only allowed for private LAN addresses — use https:// for $host"
@@ -64,34 +65,33 @@ object ServerUrl {
         }
     }
 
+    /** True for a valid plain-http URL to a private host (allowed, but shown with a warning). */
     fun isPrivateHttpUrl(raw: String): Boolean {
-        val normalized = try {
-            normalizeBaseUrl(raw)
-        } catch (_: IllegalArgumentException) {
-            return false
-        }
-        if (!normalized.startsWith("http://")) return false
-        val host = try {
-            URI(normalized).host
-        } catch (_: Exception) {
-            null
-        } ?: return false
+        val host = plainHttpHostOrNull(raw) ?: return false
         return isPrivateHost(host)
     }
 
+    /** True for a valid plain-http URL to a public host (rejected by [requireSecureUrl]). */
     fun isInsecurePublicHttpUrl(raw: String): Boolean {
+        val host = plainHttpHostOrNull(raw) ?: return false
+        return !isPrivateHost(host)
+    }
+
+    /** Host of [raw] if it is a valid http:// URL; null for https://, invalid URLs or no host. */
+    private fun plainHttpHostOrNull(raw: String): String? {
         val normalized = try {
             normalizeBaseUrl(raw)
         } catch (_: IllegalArgumentException) {
-            return false
+            return null
         }
-        if (!normalized.startsWith("http://")) return false
-        val host = try {
-            URI(normalized).host
-        } catch (_: Exception) {
-            null
-        } ?: return false
-        return !isPrivateHost(host)
+        if (!normalized.startsWith("http://")) return null
+        return hostOrNull(normalized)
+    }
+
+    private fun hostOrNull(normalizedUrl: String): String? = try {
+        URI(normalizedUrl).host
+    } catch (_: Exception) {
+        null
     }
 
     fun isPrivateHost(rawHost: String): Boolean {
@@ -183,65 +183,21 @@ class SettingsStore(context: Context) {
             prefs.edit().putString(KEY_BASE_URL, cleaned).apply()
         }
 
-    var accessToken: String
-        get() = prefs.getString(KEY_ACCESS_TOKEN, "") ?: ""
-        set(value) {
-            prefs.edit().putString(KEY_ACCESS_TOKEN, value).apply()
-        }
+    // Auth (cleared together by clearAuth).
+    var accessToken: String by stringPref(KEY_ACCESS_TOKEN)
+    var refreshToken: String by stringPref(KEY_REFRESH_TOKEN)
+    var tokenProvider: String by stringPref(KEY_TOKEN_PROVIDER)
+    var tokenExpiresAt: Long by longPref(KEY_TOKEN_EXPIRES_AT, 0L)
+    var accountLabel: String by stringPref(KEY_ACCOUNT_LABEL)
 
-    var refreshToken: String
-        get() = prefs.getString(KEY_REFRESH_TOKEN, "") ?: ""
-        set(value) {
-            prefs.edit().putString(KEY_REFRESH_TOKEN, value).apply()
-        }
+    // User preferences. "Listen automatically" must default to off.
+    var speakReplies: Boolean by booleanPref(KEY_SPEAK_REPLIES, true)
+    var autoListen: Boolean by booleanPref(KEY_AUTO_LISTEN, false)
 
-    var tokenProvider: String
-        get() = prefs.getString(KEY_TOKEN_PROVIDER, "") ?: ""
-        set(value) {
-            prefs.edit().putString(KEY_TOKEN_PROVIDER, value).apply()
-        }
-
-    var tokenExpiresAt: Long
-        get() = prefs.getLong(KEY_TOKEN_EXPIRES_AT, 0L)
-        set(value) {
-            prefs.edit().putLong(KEY_TOKEN_EXPIRES_AT, value).apply()
-        }
-
-    var accountLabel: String
-        get() = prefs.getString(KEY_ACCOUNT_LABEL, "") ?: ""
-        set(value) {
-            prefs.edit().putString(KEY_ACCOUNT_LABEL, value).apply()
-        }
-
-    var speakReplies: Boolean
-        get() = prefs.getBoolean(KEY_SPEAK_REPLIES, true)
-        set(value) {
-            prefs.edit().putBoolean(KEY_SPEAK_REPLIES, value).apply()
-        }
-
-    var autoListen: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_LISTEN, false)
-        set(value) {
-            prefs.edit().putBoolean(KEY_AUTO_LISTEN, value).apply()
-        }
-
-    var sessionId: String
-        get() = prefs.getString(KEY_SESSION_ID, "") ?: ""
-        set(value) {
-            prefs.edit().putString(KEY_SESSION_ID, value).apply()
-        }
-
-    var remindersJson: String
-        get() = prefs.getString(KEY_REMINDERS, "[]") ?: "[]"
-        set(value) {
-            prefs.edit().putString(KEY_REMINDERS, value).apply()
-        }
-
-    var askedNotificationPermission: Boolean
-        get() = prefs.getBoolean(KEY_ASKED_NOTIFICATIONS, false)
-        set(value) {
-            prefs.edit().putBoolean(KEY_ASKED_NOTIFICATIONS, value).apply()
-        }
+    // App state.
+    var sessionId: String by stringPref(KEY_SESSION_ID)
+    var remindersJson: String by stringPref(KEY_REMINDERS, "[]")
+    var askedNotificationPermission: Boolean by booleanPref(KEY_ASKED_NOTIFICATIONS, false)
 
     val hasAuth: Boolean
         get() = accessToken.isNotBlank() || refreshToken.isNotBlank()
@@ -267,6 +223,7 @@ class SettingsStore(context: Context) {
         clearSession()
     }
 
+    /** Removes username/password/cookie keys stored by pre-OAuth versions of the app. */
     fun clearLegacyAuthKeys() {
         if (prefs.contains(KEY_LEGACY_USERNAME) ||
             prefs.contains(KEY_LEGACY_PASSWORD) ||
@@ -284,7 +241,33 @@ class SettingsStore(context: Context) {
 
     fun webSocketBaseUrl(): String = ServerUrl.toWebSocketBaseUrl(baseUrl)
 
+    private fun stringPref(key: String, default: String = "") = object : ReadWriteProperty<Any?, String> {
+        override fun getValue(thisRef: Any?, property: KProperty<*>): String =
+            prefs.getString(key, default) ?: default
+
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: String) {
+            prefs.edit().putString(key, value).apply()
+        }
+    }
+
+    private fun booleanPref(key: String, default: Boolean) = object : ReadWriteProperty<Any?, Boolean> {
+        override fun getValue(thisRef: Any?, property: KProperty<*>): Boolean = prefs.getBoolean(key, default)
+
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: Boolean) {
+            prefs.edit().putBoolean(key, value).apply()
+        }
+    }
+
+    private fun longPref(key: String, default: Long) = object : ReadWriteProperty<Any?, Long> {
+        override fun getValue(thisRef: Any?, property: KProperty<*>): Long = prefs.getLong(key, default)
+
+        override fun setValue(thisRef: Any?, property: KProperty<*>, value: Long) {
+            prefs.edit().putLong(key, value).apply()
+        }
+    }
+
     companion object {
+        // Stored preference names/keys: never rename (existing installs would lose their session).
         const val PREFS_NAME = "hermes_voice"
         const val KEY_BASE_URL = "base_url"
         const val KEY_ACCESS_TOKEN = "access_token"

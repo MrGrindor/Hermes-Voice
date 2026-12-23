@@ -3,6 +3,7 @@ package com.hermesvoice
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+/** Wraps 16-bit mono PCM in a canonical 44-byte RIFF/WAVE header. */
 object WavEncoder {
     private const val HEADER_SIZE = 44
     private const val NUM_CHANNELS: Short = 1
@@ -17,21 +18,12 @@ object WavEncoder {
         val buffer = ByteBuffer.allocate(HEADER_SIZE + dataSize).order(ByteOrder.LITTLE_ENDIAN)
 
         // RIFF header
-        buffer.put('R'.code.toByte())
-        buffer.put('I'.code.toByte())
-        buffer.put('F'.code.toByte())
-        buffer.put('F'.code.toByte())
+        buffer.putTag("RIFF")
         buffer.putInt(36 + dataSize)
-        buffer.put('W'.code.toByte())
-        buffer.put('A'.code.toByte())
-        buffer.put('V'.code.toByte())
-        buffer.put('E'.code.toByte())
+        buffer.putTag("WAVE")
 
         // fmt subchunk
-        buffer.put('f'.code.toByte())
-        buffer.put('m'.code.toByte())
-        buffer.put('t'.code.toByte())
-        buffer.put(' '.code.toByte())
+        buffer.putTag("fmt ")
         buffer.putInt(16)
         buffer.putShort(PCM_FORMAT)
         buffer.putShort(NUM_CHANNELS)
@@ -41,15 +33,16 @@ object WavEncoder {
         buffer.putShort(BITS_PER_SAMPLE)
 
         // data subchunk
-        buffer.put('d'.code.toByte())
-        buffer.put('a'.code.toByte())
-        buffer.put('t'.code.toByte())
-        buffer.put('a'.code.toByte())
+        buffer.putTag("data")
         buffer.putInt(dataSize)
 
         for (sample in pcm) {
             buffer.putShort(sample)
         }
         return buffer.array()
+    }
+
+    private fun ByteBuffer.putTag(tag: String) {
+        put(tag.toByteArray(Charsets.US_ASCII))
     }
 }

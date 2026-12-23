@@ -4,13 +4,11 @@ import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.ContactsContract
-import androidx.core.content.ContextCompat
 import java.net.URLEncoder
 import java.time.Instant
 import java.time.LocalDate
@@ -36,9 +34,73 @@ object DeviceActionGuards {
     }
 }
 
+/** Result of resolving a set_reminder action's time arguments. */
+internal sealed class ReminderTimeResult {
+    data class Valid(val triggerAt: Long) : ReminderTimeResult()
+    data object InPast : ReminderTimeResult()
+    data object Unparseable : ReminderTimeResult()
+}
+
+/**
+ * Pure reminder-time resolution (unit-testable without Android framework). Precedence:
+ * `in_seconds`, then `in_minutes`, then `when_iso`.
+ */
+internal object ReminderTime {
+    fun triggerAt(action: DeviceAction, nowMs: Long, zone: ZoneId = ZoneId.systemDefault()): ReminderTimeResult {
+        if (action.args["in_seconds"] != null) {
+            return relative(action.doubleArg("in_seconds"), 1000.0, nowMs)
+        }
+        if (action.args["in_minutes"] != null) {
+            return relative(action.doubleArg("in_minutes"), 60_000.0, nowMs)
+        }
+        val iso = action.stringArg("when_iso")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return ReminderTimeResult.Unparseable
+        val triggerAt = parseIsoTimestamp(iso, zone) ?: return ReminderTimeResult.Unparseable
+        return if (triggerAt > nowMs) ReminderTimeResult.Valid(triggerAt) else ReminderTimeResult.InPast
+    }
+
+    private fun relative(amount: Double?, msPerUnit: Double, nowMs: Long): ReminderTimeResult {
+        if (amount == null || !amount.isFinite()) return ReminderTimeResult.Unparseable
+        if (amount <= 0.0) return ReminderTimeResult.InPast
+        val triggerAt = nowMs + (amount * msPerUnit).toLong()
+        return if (triggerAt > nowMs) ReminderTimeResult.Valid(triggerAt) else ReminderTimeResult.InPast
+    }
+
+    /**
+     * Accepts an offset/zoned/instant ISO-8601 timestamp, or a local date-time in [zone].
+     * A space instead of 'T' between date and time is tolerated.
+     */
+    fun parseIsoTimestamp(iso: String, zone: ZoneId = ZoneId.systemDefault()): Long? {
+        val normalized = if (iso.length >= 16 && iso[10] == ' ') {
+            iso.substring(0, 10) + "T" + iso.substring(11)
+        } else {
+            iso
+        }
+        val parsers: List<(String) -> Long> = listOf(
+            { OffsetDateTime.parse(it).toInstant().toEpochMilli() },
+            { ZonedDateTime.parse(it).toInstant().toEpochMilli() },
+            { Instant.parse(it).toEpochMilli() },
+            { LocalDateTime.parse(it).atZone(zone).toInstant().toEpochMilli() },
+        )
+        for (parse in parsers) {
+            try {
+                return parse(normalized)
+            } catch (_: Exception) {
+                // Try the next format.
+            }
+        }
+        return null
+    }
+}
+
+/**
+ * Executes parsed [DeviceAction]s. Every action validates its arguments and returns a short
+ * result chip for the UI; nothing throws to the caller.
+ */
 class DeviceActions(context: Context) {
     private val appContext = context.applicationContext
 
+    /** [userText] is what the user actually said; it gates destructive actions. */
     fun execute(action: DeviceAction, userText: String): String {
         return try {
             when (action.type) {
@@ -106,8 +168,7 @@ class DeviceActions(context: Context) {
         if (rawText.isEmpty()) return "Unsupported: set_reminder"
         val text = Reminders.clampText(rawText)
 
-        val now = System.currentTimeMillis()
-        val triggerAt = when (val result = computeReminderTriggerAt(action, now)) {
+        val triggerAt = when (val result = ReminderTime.triggerAt(action, System.currentTimeMillis())) {
             is ReminderTimeResult.Valid -> result.triggerAt
             is ReminderTimeResult.InPast -> return "Reminder time is in the past"
             is ReminderTimeResult.Unparseable -> return "Couldn't understand reminder time"
@@ -134,61 +195,7 @@ class DeviceActions(context: Context) {
         }
     }
 
-    private sealed class ReminderTimeResult {
-        data class Valid(val triggerAt: Long) : ReminderTimeResult()
-        data object InPast : ReminderTimeResult()
-        data object Unparseable : ReminderTimeResult()
-    }
-
-    private fun computeReminderTriggerAt(action: DeviceAction, nowMs: Long): ReminderTimeResult {
-        if (action.args["in_seconds"] != null) {
-            val sec = action.doubleArg("in_seconds")
-            if (sec == null || !sec.isFinite()) return ReminderTimeResult.Unparseable
-            if (sec <= 0.0) return ReminderTimeResult.InPast
-            val triggerAt = nowMs + (sec * 1000.0).toLong()
-            return if (triggerAt > nowMs) ReminderTimeResult.Valid(triggerAt) else ReminderTimeResult.InPast
-        }
-        if (action.args["in_minutes"] != null) {
-            val min = action.doubleArg("in_minutes")
-            if (min == null || !min.isFinite()) return ReminderTimeResult.Unparseable
-            if (min <= 0.0) return ReminderTimeResult.InPast
-            val triggerAt = nowMs + (min * 60_000.0).toLong()
-            return if (triggerAt > nowMs) ReminderTimeResult.Valid(triggerAt) else ReminderTimeResult.InPast
-        }
-        val iso = action.stringArg("when_iso")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return ReminderTimeResult.Unparseable
-        val triggerAt = parseIsoTimestamp(iso) ?: return ReminderTimeResult.Unparseable
-        return if (triggerAt > nowMs) ReminderTimeResult.Valid(triggerAt) else ReminderTimeResult.InPast
-    }
-
-    private fun parseIsoTimestamp(iso: String): Long? {
-        val normalized = if (iso.length >= 16 && iso[10] == ' ') {
-            iso.substring(0, 10) + "T" + iso.substring(11)
-        } else {
-            iso
-        }
-        try {
-            return OffsetDateTime.parse(normalized).toInstant().toEpochMilli()
-        } catch (_: Exception) {
-        }
-        try {
-            return ZonedDateTime.parse(normalized).toInstant().toEpochMilli()
-        } catch (_: Exception) {
-        }
-        try {
-            return Instant.parse(normalized).toEpochMilli()
-        } catch (_: Exception) {
-        }
-        try {
-            return LocalDateTime.parse(normalized)
-                .atZone(ZoneId.systemDefault())
-                .toInstant()
-                .toEpochMilli()
-        } catch (_: Exception) {
-        }
-        return null
-    }
-
+    /** Only runs when the user's own words ask to cancel (not just the model's reply). */
     private fun cancelReminders(userText: String): String {
         if (!DeviceActionGuards.isExplicitCancelRequest(userText)) {
             return "Not cancelled — ask again to confirm"
@@ -251,16 +258,13 @@ class DeviceActions(context: Context) {
         val number = if (looksLikePhoneNumber(target)) {
             target
         } else {
-            val granted = ContextCompat.checkSelfPermission(
-                appContext,
-                Manifest.permission.READ_CONTACTS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
+            if (!appContext.hasPermission(Manifest.permission.READ_CONTACTS)) {
                 return "Allow Contacts access to call $target"
             }
             lookupContactNumber(target) ?: return "No contact named $target"
         }
 
+        // ACTION_DIAL only pre-fills the dialer; the user still has to place the call.
         val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(number)}"))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (!launchSafe(dialIntent)) return "No app found for call"

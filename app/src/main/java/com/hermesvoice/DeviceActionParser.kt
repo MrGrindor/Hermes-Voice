@@ -15,17 +15,6 @@ data class DeviceAction(
 
     fun intArg(key: String): Int? = doubleArg(key)?.toInt()
 
-    fun longArg(key: String): Long? {
-        val v = args[key] ?: return null
-        return when (v) {
-            is Long -> v
-            is Int -> v.toLong()
-            is Number -> v.toDouble().toLong()
-            is String -> v.trim().toLongOrNull() ?: v.trim().toDoubleOrNull()?.toLong()
-            else -> null
-        }
-    }
-
     fun doubleArg(key: String): Double? {
         val v = args[key] ?: return null
         return when (v) {

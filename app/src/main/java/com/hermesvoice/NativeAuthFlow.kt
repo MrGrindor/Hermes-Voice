@@ -26,7 +26,6 @@ sealed interface AuthFlowState {
  * backgrounding.
  */
 object NativeAuthFlow {
-    private const val TAG = "HermesVoice"
     private const val CALLBACK_TIMEOUT_MS = 600_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -35,36 +34,18 @@ object NativeAuthFlow {
     private val _state = MutableStateFlow<AuthFlowState>(AuthFlowState.Idle)
     val state: StateFlow<AuthFlowState> = _state.asStateFlow()
 
+    // Every begin/cancel bumps the id so callbacks from a superseded flow are ignored.
     private var activeFlowId: Long = 0L
     private var activeJob: Job? = null
     private var activeServer: CallbackServer? = null
-    private var pendingVerifier: String? = null
-    private var pendingState: String? = null
 
-    fun isActive(): Boolean {
-        val current = _state.value
-        return current is AuthFlowState.Waiting || current is AuthFlowState.Exchanging
-    }
-
+    /** Starts a browser sign-in and returns the authorize URL to open. */
     fun begin(context: Context, baseUrl: String): String {
         val safeBaseUrl = ServerUrl.requireSecureUrl(baseUrl)
         val appContext = context.applicationContext
 
         // Cancel any in-flight flow before starting a new one.
-        val oldJob: Job?
-        val oldServer: CallbackServer?
-        synchronized(lock) {
-            activeFlowId += 1L
-            oldJob = activeJob
-            activeJob = null
-            oldServer = activeServer
-            activeServer = null
-            pendingVerifier = null
-            pendingState = null
-            _state.value = AuthFlowState.Idle
-        }
-        oldJob?.cancel()
-        oldServer?.close()
+        abandonActiveFlow()
 
         val server = CallbackServer()
         val port = try {
@@ -92,12 +73,10 @@ object NativeAuthFlow {
             activeFlowId += 1L
             flowId = activeFlowId
             activeServer = server
-            pendingVerifier = verifier
-            pendingState = expectedState
             _state.value = AuthFlowState.Waiting(port)
         }
 
-        Log.i(TAG, "sign-in started, port=$port")
+        Log.i(LOG_TAG, "sign-in started, port=$port")
         AuthCallbackService.start(appContext)
 
         val job = scope.launch {
@@ -106,8 +85,9 @@ object NativeAuthFlow {
                     timeoutMs = CALLBACK_TIMEOUT_MS,
                     expectedState = expectedState,
                 )
+                // CallbackServer already rejects a wrong state; re-checked here as defence in depth.
                 val stateOk = constantTimeEquals(callback.state, expectedState)
-                Log.i(TAG, "callback received, state ok=$stateOk, error=${callback.error ?: "none"}")
+                Log.i(LOG_TAG, "callback received, state ok=$stateOk, error=${callback.error ?: "none"}")
 
                 if (!stateOk) {
                     failFlow(flowId, appContext, "Sign-in failed (state mismatch)")
@@ -133,23 +113,21 @@ object NativeAuthFlow {
                 if (!updateStateIfCurrent(flowId, AuthFlowState.Exchanging)) {
                     return@launch
                 }
-                Log.i(TAG, "exchanging authorization code")
+                Log.i(LOG_TAG, "exchanging authorization code")
 
                 val client = HermesClient(SettingsStore(appContext))
                 client.exchangeNativeCode(code, verifier)
                 val label = client.connectionSummary()
                 if (updateStateIfCurrent(flowId, AuthFlowState.Succeeded(label))) {
-                    Log.i(TAG, "signed in")
+                    Log.i(LOG_TAG, "signed in")
                     AuthCallbackService.finish(appContext, success = true, label = label)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AuthTimeoutException) {
-                val msg = e.message ?: AuthTimeoutException.DEFAULT_MESSAGE
-                failFlow(flowId, appContext, msg)
+                failFlow(flowId, appContext, e.message ?: AuthTimeoutException.DEFAULT_MESSAGE)
             } catch (e: Exception) {
-                val msg = e.message ?: "Sign-in failed"
-                failFlow(flowId, appContext, msg)
+                failFlow(flowId, appContext, e.message ?: "Sign-in failed")
             } finally {
                 server.close()
                 clearFlowResourcesIfCurrent(flowId)
@@ -168,22 +146,8 @@ object NativeAuthFlow {
     }
 
     fun cancel(context: Context) {
-        val appContext = context.applicationContext
-        val jobToCancel: Job?
-        val serverToClose: CallbackServer?
-        synchronized(lock) {
-            activeFlowId += 1L
-            jobToCancel = activeJob
-            activeJob = null
-            serverToClose = activeServer
-            activeServer = null
-            pendingVerifier = null
-            pendingState = null
-            _state.value = AuthFlowState.Idle
-        }
-        jobToCancel?.cancel()
-        serverToClose?.close()
-        AuthCallbackService.stop(appContext)
+        abandonActiveFlow()
+        AuthCallbackService.stop(context.applicationContext)
     }
 
     fun reset() {
@@ -195,9 +159,25 @@ object NativeAuthFlow {
         }
     }
 
+    /** Invalidates the current flow (if any), returns to Idle and releases its job and server. */
+    private fun abandonActiveFlow() {
+        val oldJob: Job?
+        val oldServer: CallbackServer?
+        synchronized(lock) {
+            activeFlowId += 1L
+            oldJob = activeJob
+            activeJob = null
+            oldServer = activeServer
+            activeServer = null
+            _state.value = AuthFlowState.Idle
+        }
+        oldJob?.cancel()
+        oldServer?.close()
+    }
+
     private fun failFlow(flowId: Long, appContext: Context, message: String) {
         if (updateStateIfCurrent(flowId, AuthFlowState.Failed(message))) {
-            Log.i(TAG, "sign-in failed: $message")
+            Log.i(LOG_TAG, "sign-in failed: $message")
             AuthCallbackService.finish(appContext, success = false, label = null)
         }
     }
@@ -215,8 +195,6 @@ object NativeAuthFlow {
             if (activeFlowId != flowId) return
             activeJob = null
             activeServer = null
-            pendingVerifier = null
-            pendingState = null
         }
     }
 }

@@ -16,9 +16,11 @@ sealed class RecordingResult {
     data class Error(val message: String) : RecordingResult()
 }
 
+/** Records one utterance from the phone microphone at [SAMPLE_RATE], ended by [VoiceEndpointer]. */
 class VoiceRecorder {
     private val stopRequested = AtomicBoolean(false)
 
+    /** Ends the current recording after the next read, keeping what was captured so far. */
     fun requestStopEarly() {
         stopRequested.set(true)
     }
@@ -47,7 +49,7 @@ class VoiceRecorder {
                 AudioFormat.ENCODING_PCM_16BIT,
                 bufferSizeBytes,
             )
-        } catch (e: SecurityException) {
+        } catch (_: SecurityException) {
             return@withContext RecordingResult.Error("Microphone permission needed")
         } catch (e: Exception) {
             return@withContext RecordingResult.Error("Could not initialize microphone: ${e.message ?: "error"}")
@@ -72,6 +74,15 @@ class VoiceRecorder {
             }
         }
 
+        fun finishOnStopRequest(): RecordingResult {
+            flushRemainder()
+            return if (totalSamples > 0) {
+                RecordingResult.Recorded(flatten(chunks, totalSamples))
+            } else {
+                RecordingResult.NoSpeech
+            }
+        }
+
         try {
             recorder.startRecording()
             while (isActive) {
@@ -87,16 +98,10 @@ class VoiceRecorder {
                     totalSamples += frame.size
 
                     val rms = VoiceEndpointer.computeRms(frame)
-                    val level = (rms / 5000.0).toFloat().coerceIn(0f, 1f)
-                    onLevel(level)
+                    onLevel((rms / LEVEL_FULL_SCALE_RMS).toFloat().coerceIn(0f, 1f))
 
                     if (stopRequested.get()) {
-                        flushRemainder()
-                        return@withContext if (totalSamples > 0) {
-                            RecordingResult.Recorded(flatten(chunks, totalSamples))
-                        } else {
-                            RecordingResult.NoSpeech
-                        }
+                        return@withContext finishOnStopRequest()
                     }
 
                     when (endpointer.onFrame(frame)) {
@@ -113,12 +118,7 @@ class VoiceRecorder {
                 }
 
                 if (stopRequested.get()) {
-                    flushRemainder()
-                    return@withContext if (totalSamples > 0) {
-                        RecordingResult.Recorded(flatten(chunks, totalSamples))
-                    } else {
-                        RecordingResult.NoSpeech
-                    }
+                    return@withContext finishOnStopRequest()
                 }
             }
             RecordingResult.Cancelled
@@ -149,5 +149,6 @@ class VoiceRecorder {
     companion object {
         const val SAMPLE_RATE = 16000
         const val CHUNK_SAMPLES = 1600 // 100 ms at 16 kHz
+        private const val LEVEL_FULL_SCALE_RMS = 5000.0 // RMS shown as a full mic-level bar
     }
 }

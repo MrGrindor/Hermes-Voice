@@ -8,11 +8,9 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -23,6 +21,10 @@ data class ReminderEntry(
     val triggerAt: Long,
 )
 
+/**
+ * Reminders persisted as JSON in [SettingsStore.remindersJson] and fired by AlarmManager into
+ * [ReminderReceiver]. Alarms are re-armed on app start and after boot ([rescheduleAll]).
+ */
 object Reminders {
     const val CHANNEL_ID = "reminders"
     const val EXTRA_REMINDER_ID = "id"
@@ -34,11 +36,9 @@ object Reminders {
     fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(6)
 
     fun loadAll(context: Context): List<ReminderEntry> {
-        val store = SettingsStore(context)
-        val raw = store.remindersJson
         val out = mutableListOf<ReminderEntry>()
         try {
-            val arr = JSONArray(raw)
+            val arr = JSONArray(SettingsStore(context).remindersJson)
             for (i in 0 until arr.length()) {
                 if (out.size >= MAX_REMINDERS) break
                 val obj = arr.optJSONObject(i) ?: continue
@@ -50,6 +50,7 @@ object Reminders {
                 }
             }
         } catch (_: Exception) {
+            // Corrupt storage: keep whatever parsed so far (the next save rewrites it cleanly).
         }
         return out
     }
@@ -91,6 +92,7 @@ object Reminders {
         return existing.size
     }
 
+    /** Re-arms every stored reminder; ones already due fire about a second from now. */
     fun rescheduleAll(context: Context) {
         val appContext = context.applicationContext
         val now = System.currentTimeMillis()
@@ -103,15 +105,9 @@ object Reminders {
     }
 
     fun canPostNotifications(context: Context): Boolean {
-        val notifManager = NotificationManagerCompat.from(context)
-        if (!notifManager.areNotificationsEnabled()) return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            return false
-        }
-        return true
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            context.hasPermission(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     fun removeById(context: Context, id: String): ReminderEntry? {
@@ -139,6 +135,7 @@ object Reminders {
         manager.createNotificationChannel(channel)
     }
 
+    /** Exact alarm when allowed (Android 12+ may deny it), otherwise an inexact idle-safe one. */
     private fun scheduleAlarm(context: Context, id: String, triggerAt: Long) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pendingIntent = reminderPendingIntent(context, id)
@@ -177,7 +174,6 @@ class ReminderReceiver : BroadcastReceiver() {
 
         val entry = Reminders.removeById(context, id) ?: return
 
-        val notifManager = NotificationManagerCompat.from(context)
         Reminders.ensureChannel(context)
         val contentIntent = PendingIntent.getActivity(
             context,
@@ -193,6 +189,7 @@ class ReminderReceiver : BroadcastReceiver() {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .build()
 
+        // Reminder text stays off the lock screen; only the public version shows there.
         val notification = NotificationCompat.Builder(context, Reminders.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_voice)
             .setContentTitle("Reminder")
@@ -206,7 +203,7 @@ class ReminderReceiver : BroadcastReceiver() {
             .setContentIntent(contentIntent)
             .build()
 
-        notifManager.notify(id.hashCode(), notification)
+        NotificationManagerCompat.from(context).notify(id.hashCode(), notification)
     }
 }
 

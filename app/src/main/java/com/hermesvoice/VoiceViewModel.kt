@@ -51,7 +51,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(
         UiState(
             isConfigured = settingsStore.isConfigured,
-            statusText = if (settingsStore.isConfigured) "Ready" else "Not connected",
+            statusText = idleStatus(settingsStore.isConfigured),
         )
     )
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
@@ -64,13 +64,14 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshConfiguration() {
         val configured = settingsStore.isConfigured
         _uiState.update { cur ->
+            // Signing in again (in Settings) clears a stale "session expired" error.
             val clearExpiredError = configured &&
                 cur.phase == VoicePhase.Error &&
                 cur.error == HermesClient.SESSION_EXPIRED_MESSAGE
             val status = when {
-                !configured -> "Not connected"
-                clearExpiredError -> "Ready"
-                cur.phase == VoicePhase.Idle && cur.statusText == "Not connected" -> "Ready"
+                !configured -> STATUS_NOT_CONNECTED
+                clearExpiredError -> STATUS_READY
+                cur.phase == VoicePhase.Idle && cur.statusText == STATUS_NOT_CONNECTED -> STATUS_READY
                 else -> cur.statusText
             }
             cur.copy(
@@ -91,7 +92,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.value = UiState(
             phase = VoicePhase.Idle,
             isConfigured = configured,
-            statusText = if (configured) "New conversation" else "Not connected",
+            statusText = if (configured) "New conversation" else STATUS_NOT_CONNECTED,
         )
     }
 
@@ -112,6 +113,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Mic button: stop early while listening, barge in while speaking, otherwise start. */
     fun onMicTapped() {
         when (_uiState.value.phase) {
             VoicePhase.Listening -> {
@@ -145,76 +147,16 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            when (val result = voiceRecorder.record(onLevel = { level ->
+            val result = voiceRecorder.record(onLevel = { level ->
                 _uiState.update { cur ->
                     if (cur.phase == VoicePhase.Listening) cur.copy(micLevel = level) else cur
                 }
-            })) {
-                is RecordingResult.NoSpeech -> {
-                    _uiState.update {
-                        it.copy(
-                            phase = VoicePhase.Idle,
-                            statusText = "Didn't hear anything",
-                            micLevel = 0f,
-                        )
-                    }
-                }
-                is RecordingResult.Cancelled -> {
-                    _uiState.update {
-                        it.copy(
-                            phase = VoicePhase.Idle,
-                            statusText = "Ready",
-                            micLevel = 0f,
-                        )
-                    }
-                }
-                is RecordingResult.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            phase = VoicePhase.Error,
-                            statusText = "Error",
-                            error = result.message,
-                            canRetry = false,
-                            micLevel = 0f,
-                        )
-                    }
-                }
-                is RecordingResult.Recorded -> {
-                    _uiState.update {
-                        it.copy(
-                            phase = VoicePhase.Transcribing,
-                            statusText = "Transcribing…",
-                            micLevel = 0f,
-                        )
-                    }
-                    try {
-                        val wavBytes = withContext(Dispatchers.Default) {
-                            WavEncoder.encode(result.pcm, VoiceRecorder.SAMPLE_RATE)
-                        }
-                        val transcript = hermesClient.transcribe(wavBytes)
-                        if (transcript.isBlank()) {
-                            _uiState.update {
-                                it.copy(
-                                    phase = VoicePhase.Idle,
-                                    statusText = "Didn't catch that — try again",
-                                )
-                            }
-                            return@launch
-                        }
-                        runAgentTurn(transcript)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        _uiState.update {
-                            it.copy(
-                                phase = VoicePhase.Error,
-                                statusText = "Error",
-                                error = e.message ?: "Transcription failed",
-                                canRetry = false,
-                            )
-                        }
-                    }
-                }
+            })
+            when (result) {
+                is RecordingResult.NoSpeech -> showIdle("Didn't hear anything")
+                is RecordingResult.Cancelled -> showIdle(STATUS_READY)
+                is RecordingResult.Error -> showError(result.message, canRetry = false)
+                is RecordingResult.Recorded -> transcribeAndRespond(result.pcm)
             }
         }
     }
@@ -241,6 +183,37 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun transcribeAndRespond(pcm: ShortArray) {
+        _uiState.update {
+            it.copy(
+                phase = VoicePhase.Transcribing,
+                statusText = "Transcribing…",
+                micLevel = 0f,
+            )
+        }
+        val transcript = try {
+            val wavBytes = withContext(Dispatchers.Default) {
+                WavEncoder.encode(pcm, VoiceRecorder.SAMPLE_RATE)
+            }
+            hermesClient.transcribe(wavBytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            showError(e.message ?: "Transcription failed", canRetry = false)
+            return
+        }
+        if (transcript.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    phase = VoicePhase.Idle,
+                    statusText = "Didn't catch that — try again",
+                )
+            }
+            return
+        }
+        runAgentTurn(transcript)
+    }
+
     private suspend fun runAgentTurn(userUtterance: String) {
         lastPromptForRetry = userUtterance
         _uiState.update {
@@ -258,21 +231,9 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         try {
-            val prompt = Prompts.build(userUtterance)
             val rawReply = hermesClient.runTurn(
-                promptText = prompt,
-                onDelta = { accumulated ->
-                    val visible = accumulated.substringBefore("```hermes-device").trim()
-                    if (visible.isNotEmpty()) {
-                        _uiState.update { cur ->
-                            if (cur.phase == VoicePhase.Thinking) {
-                                cur.copy(partialReply = visible)
-                            } else {
-                                cur
-                            }
-                        }
-                    }
-                },
+                promptText = Prompts.build(userUtterance),
+                onDelta = ::showPartialReply,
                 onStatus = { status ->
                     _uiState.update { cur ->
                         if (cur.phase == VoicePhase.Thinking) cur.copy(statusText = status) else cur
@@ -283,6 +244,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             val parsed = DeviceActionParser.parse(rawReply)
             val actionChips = if (parsed.actions.isNotEmpty()) {
                 withContext(Dispatchers.IO) {
+                    // The user's own words gate destructive actions (see DeviceActionGuards).
                     parsed.actions.map { action -> deviceActions.execute(action, userUtterance) }
                 }
             } else {
@@ -310,39 +272,63 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     phase = VoicePhase.Idle,
-                    statusText = "Ready",
+                    statusText = STATUS_READY,
                     completedExchangeSeq = it.completedExchangeSeq + 1,
                 )
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            _uiState.update {
-                it.copy(
-                    phase = VoicePhase.Error,
-                    statusText = "Error",
-                    error = e.message ?: "Request failed",
-                    canRetry = true,
-                )
-            }
+            showError(e.message ?: "Request failed", canRetry = true)
         }
     }
 
+    /** Streams the reply so far, hiding a (possibly partial) hermes-device action block. */
+    private fun showPartialReply(accumulated: String) {
+        val visible = accumulated.substringBefore("```hermes-device").trim()
+        if (visible.isEmpty()) return
+        _uiState.update { cur ->
+            if (cur.phase == VoicePhase.Thinking) cur.copy(partialReply = visible) else cur
+        }
+    }
+
+    private fun showIdle(statusText: String) {
+        _uiState.update {
+            it.copy(
+                phase = VoicePhase.Idle,
+                statusText = statusText,
+                micLevel = 0f,
+            )
+        }
+    }
+
+    private fun showError(message: String, canRetry: Boolean) {
+        _uiState.update {
+            it.copy(
+                phase = VoicePhase.Error,
+                statusText = "Error",
+                error = message,
+                canRetry = canRetry,
+                micLevel = 0f,
+            )
+        }
+    }
+
+    /** Speaks [text] via server TTS; any failure silently falls back to the text on screen. */
     private suspend fun speakReplySafely(text: String) {
         val tempFile = try {
             val audio = hermesClient.speak(text)
             withContext(Dispatchers.IO) {
                 val cacheDir = getApplication<Application>().cacheDir
-                cacheDir.listFiles { file -> file.name.startsWith("tts_") }
+                cacheDir.listFiles { file -> file.name.startsWith(TTS_FILE_PREFIX) }
                     ?.forEach { it.delete() }
-                val file = File(cacheDir, "tts_${System.currentTimeMillis()}.${audio.extension}")
+                val file = File(cacheDir, "$TTS_FILE_PREFIX${System.currentTimeMillis()}.${audio.extension}")
                 file.writeBytes(audio.bytes)
                 file
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // Fall back to showing text silently on any TTS failure.
             return
         }
 
@@ -351,10 +337,10 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // Fall back to showing text silently on playback failure.
         }
     }
 
+    /** Plays [file] to completion (or error/cancellation), then releases the player and deletes it. */
     private suspend fun playAudioFile(file: File) = suspendCancellableCoroutine<Unit> { cont ->
         val player = MediaPlayer()
         synchronized(playerLock) {
@@ -362,35 +348,27 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             activePlayer = player
         }
 
-        fun deleteTempFileQuietly() {
+        fun releaseAndDeleteFile() {
+            synchronized(playerLock) {
+                if (activePlayer === player) {
+                    activePlayer = null
+                }
+            }
+            releaseQuietly(player)
             try {
                 file.delete()
             } catch (_: Exception) {
             }
         }
 
-        fun cleanupAndResume() {
-            synchronized(playerLock) {
-                if (activePlayer === player) {
-                    activePlayer = null
-                }
-            }
-            releaseQuietly(player)
-            deleteTempFileQuietly()
+        fun finishPlayback() {
+            releaseAndDeleteFile()
             if (cont.isActive) {
                 cont.resume(Unit)
             }
         }
 
-        cont.invokeOnCancellation {
-            synchronized(playerLock) {
-                if (activePlayer === player) {
-                    activePlayer = null
-                }
-            }
-            releaseQuietly(player)
-            deleteTempFileQuietly()
-        }
+        cont.invokeOnCancellation { releaseAndDeleteFile() }
 
         try {
             player.setAudioAttributes(
@@ -400,21 +378,21 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     .build()
             )
             player.setDataSource(file.absolutePath)
-            player.setOnCompletionListener { cleanupAndResume() }
+            player.setOnCompletionListener { finishPlayback() }
             player.setOnErrorListener { _, _, _ ->
-                cleanupAndResume()
+                finishPlayback()
                 true
             }
             player.setOnPreparedListener { mp ->
                 if (cont.isActive) {
                     mp.start()
                 } else {
-                    cleanupAndResume()
+                    finishPlayback()
                 }
             }
             player.prepareAsync()
         } catch (_: Exception) {
-            cleanupAndResume()
+            finishPlayback()
         }
     }
 
@@ -426,7 +404,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             if (cur.phase == VoicePhase.Listening) {
                 cur.copy(
                     phase = VoicePhase.Idle,
-                    statusText = if (cur.isConfigured) "Ready" else "Not connected",
+                    statusText = idleStatus(cur.isConfigured),
                     micLevel = 0f,
                 )
             } else {
@@ -460,5 +438,13 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         cancelActiveWork()
         super.onCleared()
+    }
+
+    private companion object {
+        const val STATUS_READY = "Ready"
+        const val STATUS_NOT_CONNECTED = "Not connected"
+        const val TTS_FILE_PREFIX = "tts_"
+
+        fun idleStatus(configured: Boolean): String = if (configured) STATUS_READY else STATUS_NOT_CONNECTED
     }
 }
