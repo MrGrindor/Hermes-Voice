@@ -7,7 +7,6 @@ import android.content.Intent
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.Uri
-import android.provider.AlarmClock
 import android.provider.ContactsContract
 import java.net.URLEncoder
 import java.time.Instant
@@ -111,7 +110,7 @@ class DeviceActions(context: Context) {
     private val appContext = context.applicationContext
 
     /** [userText] is what the user actually said; it gates destructive actions. */
-    fun execute(action: DeviceAction, userText: String): String {
+    fun execute(action: DeviceAction, userText: String): ActionResult {
         return try {
             when (action.type) {
                 "set_timer" -> setTimer(action)
@@ -122,71 +121,75 @@ class DeviceActions(context: Context) {
                 "web_search" -> webSearch(action)
                 "call" -> callTarget(action)
                 "flashlight" -> flashlight(action)
-                else -> "Unsupported: ${action.type}"
+                else -> notDone("Unsupported: ${action.type}")
             }
         } catch (_: ActivityNotFoundException) {
-            "No app found for ${action.type}"
+            notDone("No app found for ${action.type}")
         } catch (_: Exception) {
-            "Couldn't run ${action.type}"
+            notDone("Couldn't run ${action.type}")
         }
     }
 
-    private fun setTimer(action: DeviceAction): String {
-        val seconds = action.intArg("seconds") ?: return "Unsupported: set_timer"
-        if (seconds !in 1..86400) return "Unsupported: set_timer"
-        val label = action.stringArg("label")?.trim()?.takeIf { it.isNotEmpty() }
+    private fun done(text: String) = ActionResult(text, done = true)
+    private fun notDone(text: String) = ActionResult(text, done = false)
 
-        val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
-            putExtra(AlarmClock.EXTRA_LENGTH, seconds)
-            if (label != null) putExtra(AlarmClock.EXTRA_MESSAGE, label)
-            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        if (!launchSafe(intent)) return "No app found for set_timer"
-
-        val minutes = seconds / 60
-        val remSeconds = seconds % 60
-        val duration = String.format(Locale.US, "%d:%02d", minutes, remSeconds)
-        return "Timer set · ${label ?: "Timer"} · $duration"
+    private fun setTimer(action: DeviceAction): ActionResult {
+        val seconds = action.intArg("seconds") ?: return notDone("Unsupported: set_timer")
+        if (seconds !in 1..86400) return notDone("Unsupported: set_timer")
+        val label = clockLabel(action)
+        return setClock(
+            ClockEntry(
+                id = Reminders.newId(),
+                kind = ClockKind.TIMER,
+                label = label,
+                triggerAt = ClockTime.timerTrigger(System.currentTimeMillis(), seconds),
+            ),
+            set = ClockTexts.timerSet(label, seconds),
+        )
     }
 
-    private fun setAlarm(action: DeviceAction): String {
-        val hour = action.intArg("hour") ?: return "Unsupported: set_alarm"
-        val minute = action.intArg("minute") ?: return "Unsupported: set_alarm"
-        if (hour !in 0..23 || minute !in 0..59) return "Unsupported: set_alarm"
-        val label = action.stringArg("label")?.trim()?.takeIf { it.isNotEmpty() }
-
-        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-            putExtra(AlarmClock.EXTRA_HOUR, hour)
-            putExtra(AlarmClock.EXTRA_MINUTES, minute)
-            if (label != null) putExtra(AlarmClock.EXTRA_MESSAGE, label)
-            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        if (!launchSafe(intent)) return "No app found for set_alarm"
-
-        val timeText = String.format(Locale.US, "%02d:%02d", hour, minute)
-        return if (label != null) {
-            "Alarm set · $label · $timeText"
-        } else {
-            "Alarm set · $timeText"
-        }
+    private fun setAlarm(action: DeviceAction): ActionResult {
+        val hour = action.intArg("hour") ?: return notDone("Unsupported: set_alarm")
+        val minute = action.intArg("minute") ?: return notDone("Unsupported: set_alarm")
+        if (hour !in 0..23 || minute !in 0..59) return notDone("Unsupported: set_alarm")
+        val label = clockLabel(action)
+        return setClock(
+            ClockEntry(
+                id = Reminders.newId(),
+                kind = ClockKind.ALARM,
+                label = label,
+                triggerAt = ClockTime.nextAlarm(System.currentTimeMillis(), hour, minute),
+            ),
+            set = ClockTexts.alarmSet(label, hour, minute),
+        )
     }
 
-    private fun setReminder(action: DeviceAction): String {
+    private fun clockLabel(action: DeviceAction): String? =
+        action.stringArg("label")?.let { Reminders.clampText(it) }?.takeIf { it.isNotEmpty() }
+
+    /** Schedules [entry]; [set] is only reported once that succeeded. */
+    private fun setClock(entry: ClockEntry, set: String): ActionResult =
+        when (ClockAlarms.schedule(appContext, entry)) {
+            ClockStore.Added.OK ->
+                if (ClockAlarms.canRing(appContext)) done(set) else notDone("$set · notifications off")
+            ClockStore.Added.FULL -> notDone("Too many timers and alarms — stop some first")
+            ClockStore.Added.NOT_ARMED -> notDone("Couldn't set the ${entry.kind.name.lowercase(Locale.US)}")
+        }
+
+    private fun setReminder(action: DeviceAction): ActionResult {
         val rawText = action.stringArg("text")?.trim().orEmpty()
-        if (rawText.isEmpty()) return "Unsupported: set_reminder"
+        if (rawText.isEmpty()) return notDone("Unsupported: set_reminder")
         val text = Reminders.clampText(rawText)
 
         val triggerAt = when (val result = ReminderTime.triggerAt(action, System.currentTimeMillis())) {
             is ReminderTimeResult.Valid -> result.triggerAt
-            is ReminderTimeResult.InPast -> return "Reminder time is in the past"
-            is ReminderTimeResult.Unparseable -> return "Couldn't understand reminder time"
+            is ReminderTimeResult.InPast -> return notDone("Reminder time is in the past")
+            is ReminderTimeResult.Unparseable -> return notDone("Couldn't understand reminder time")
         }
 
         val id = Reminders.newId()
         if (!Reminders.schedule(appContext, id, text, triggerAt)) {
-            return "Too many reminders — clear some first"
+            return notDone("Too many reminders — clear some first")
         }
 
         val zone = ZoneId.systemDefault()
@@ -199,24 +202,24 @@ class DeviceActions(context: Context) {
         }
         val baseResult = "Reminder set · $text · ${zdt.format(formatter)}"
         return if (Reminders.canPostNotifications(appContext)) {
-            baseResult
+            done(baseResult)
         } else {
-            "$baseResult · notifications off"
+            notDone("$baseResult · notifications off")
         }
     }
 
     /** Only runs when the user's own words ask to cancel (not just the model's reply). */
-    private fun cancelReminders(userText: String): String {
+    private fun cancelReminders(userText: String): ActionResult {
         if (!DeviceActionGuards.isExplicitCancelRequest(userText)) {
-            return "Not cancelled — ask again to confirm"
+            return notDone("Not cancelled — ask again to confirm")
         }
         val count = Reminders.cancelAll(appContext)
-        return "Cleared $count reminders"
+        return done("Cleared $count reminders")
     }
 
-    private fun openApp(action: DeviceAction): String {
+    private fun openApp(action: DeviceAction): ActionResult {
         val name = action.stringArg("name")?.trim().orEmpty()
-        if (name.isEmpty()) return "Unsupported: open_app"
+        if (name.isEmpty()) return notDone("Unsupported: open_app")
 
         val pm = appContext.packageManager
         val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -243,42 +246,52 @@ class DeviceActions(context: Context) {
             }
         }
 
-        val chosen = exactMatch ?: containsMatch ?: return "Couldn't find an app called $name"
-        if (!launchSafe(chosen.second)) return "Couldn't find an app called $name"
-        return "Opened ${chosen.first}"
+        val chosen = exactMatch ?: containsMatch ?: return notDone("Couldn't find an app called $name")
+        val (label, launchIntent) = chosen
+        return ActivityLaunch.run(
+            appContext,
+            launchIntent,
+            LaunchTexts("open $label", done = "Opened $label", failed = "Couldn't find an app called $name"),
+        )
     }
 
-    private fun webSearch(action: DeviceAction): String {
+    private fun webSearch(action: DeviceAction): ActionResult {
         val query = action.stringArg("query")?.trim().orEmpty()
-        if (query.isEmpty()) return "Unsupported: web_search"
+        if (query.isEmpty()) return notDone("Unsupported: web_search")
 
         val encoded = URLEncoder.encode(query, "UTF-8")
         val searchIntent = Intent(
             Intent.ACTION_VIEW,
             Uri.parse("https://duckduckgo.com/?q=$encoded"),
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (!launchSafe(searchIntent)) return "No app found for web_search"
-        return "Searching · $query"
+        return ActivityLaunch.run(
+            appContext,
+            searchIntent,
+            LaunchTexts("search for $query", done = "Searching · $query", failed = "No app found for web_search"),
+        )
     }
 
-    private fun callTarget(action: DeviceAction): String {
+    private fun callTarget(action: DeviceAction): ActionResult {
         val target = action.stringArg("target")?.trim().orEmpty()
-        if (target.isEmpty()) return "Unsupported: call"
+        if (target.isEmpty()) return notDone("Unsupported: call")
 
         val number = if (looksLikePhoneNumber(target)) {
             target
         } else {
             if (!appContext.hasPermission(Manifest.permission.READ_CONTACTS)) {
-                return "Allow Contacts access to call $target"
+                return notDone("Allow Contacts access to call $target")
             }
-            lookupContactNumber(target) ?: return "No contact named $target"
+            lookupContactNumber(target) ?: return notDone("No contact named $target")
         }
 
         // ACTION_DIAL only pre-fills the dialer; the user still has to place the call.
         val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(number)}"))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (!launchSafe(dialIntent)) return "No app found for call"
-        return "Calling $target"
+        return ActivityLaunch.run(
+            appContext,
+            dialIntent,
+            LaunchTexts("call $target", done = "Calling $target", failed = "No app found for call"),
+        )
     }
 
     private fun looksLikePhoneNumber(value: String): Boolean {
@@ -311,29 +324,19 @@ class DeviceActions(context: Context) {
         return null
     }
 
-    private fun flashlight(action: DeviceAction): String {
-        val on = action.booleanArg("on") ?: return "Unsupported: flashlight"
+    private fun flashlight(action: DeviceAction): ActionResult {
+        val on = action.booleanArg("on") ?: return notDone("Unsupported: flashlight")
         val cameraManager = appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
-            ?: return "No flashlight"
+            ?: return notDone("No flashlight")
         return try {
             val cameraId = cameraManager.cameraIdList.firstOrNull { id ->
                 val chars = cameraManager.getCameraCharacteristics(id)
                 chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            } ?: return "No flashlight"
+            } ?: return notDone("No flashlight")
             cameraManager.setTorchMode(cameraId, on)
-            if (on) "Flashlight on" else "Flashlight off"
+            done(if (on) "Flashlight on" else "Flashlight off")
         } catch (_: Exception) {
-            "No flashlight"
-        }
-    }
-
-    private fun launchSafe(intent: Intent): Boolean {
-        if (intent.resolveActivity(appContext.packageManager) == null) return false
-        return try {
-            appContext.startActivity(intent)
-            true
-        } catch (_: ActivityNotFoundException) {
-            false
+            notDone("No flashlight")
         }
     }
 

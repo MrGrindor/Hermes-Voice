@@ -1,5 +1,6 @@
 package com.hermesvoice.car
 
+import com.hermesvoice.ActionResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -267,5 +268,23 @@ class CarTextsTest {
     fun spokenPrefixNoOverflowOnLongDurations() {
         val text = "x".repeat(10_000)
         assertEquals(5_000, CarTexts.spokenPrefix(text, Int.MAX_VALUE / 2, Int.MAX_VALUE - 1).length)
+    }
+
+    @Test
+    fun onlyActionsThatHappenedGetACheckMark() {
+        assertEquals("", CarTexts.actionSummary(emptyList()))
+        assertEquals(
+            "✓ Timer set · Pasta · 2:00",
+            CarTexts.actionSummary(listOf(ActionResult("Timer set · Pasta · 2:00", done = true))),
+        )
+        assertEquals(
+            "✓ Flashlight on · Open the phone and tap the notification to open Spotify",
+            CarTexts.actionSummary(
+                listOf(
+                    ActionResult("Flashlight on", done = true),
+                    ActionResult("Open the phone and tap the notification to open Spotify", done = false),
+                ),
+            ),
+        )
     }
 }

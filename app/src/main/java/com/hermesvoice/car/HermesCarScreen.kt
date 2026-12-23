@@ -68,14 +68,13 @@ class HermesCarScreen(
         val hermesText = if (captions) state.spokenText else state.replyText
         if (hermesText.isNotBlank() || state.actionText.isNotBlank()) {
             val hermesRow = Row.Builder().setTitle(carContext.getString(R.string.car_row_hermes))
-            val done = if (state.actionText.isNotBlank()) "✓ ${state.actionText}" else ""
-            if (hermesText.isNotBlank() && done.isNotEmpty()) {
+            if (hermesText.isNotBlank() && state.actionText.isNotBlank()) {
                 addFittedTexts(hermesRow, hermesText, maxLines = 1, tail = captions)
-                addFittedTexts(hermesRow, done, maxLines = 1)
+                addFittedTexts(hermesRow, state.actionText, maxLines = 1)
             } else if (hermesText.isNotBlank()) {
                 addFittedTexts(hermesRow, hermesText, tail = captions)
             } else {
-                addFittedTexts(hermesRow, done, maxLines = 1)
+                addFittedTexts(hermesRow, state.actionText, maxLines = 1)
             }
             paneBuilder.addRow(hermesRow.build())
         }

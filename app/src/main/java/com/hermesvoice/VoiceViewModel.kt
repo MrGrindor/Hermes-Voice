@@ -262,7 +262,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             val actionChips = if (parsed.actions.isNotEmpty()) {
                 withContext(Dispatchers.IO) {
                     // The user's own words gate destructive actions (see DeviceActionGuards).
-                    parsed.actions.map { action -> deviceActions.execute(action, userUtterance) }
+                    parsed.actions.map { action -> deviceActions.execute(action, userUtterance).text }
                 }
             } else {
                 emptyList()

@@ -92,6 +92,7 @@ needed — the main activity opens the card when launched normally):
 | `cookies` | string | `""` — persisted `Cookie` request header value |
 | `session_id` | string | `""` — Hermes session used for the voice conversation |
 | `reminders` | string | `"[]"` — JSON array of pending reminders |
+| `clock_alarms` | string | `"[]"` — JSON array of pending timers and alarms (§9a) |
 
 A URL helper should accept `http://host:port` / `https://host` and derive the WebSocket base by replacing
 `http`→`ws`, `https`→`wss`. Reject an empty/invalid URL with a clear message. Do not append a port.
@@ -232,7 +233,7 @@ Note the gateway is fine with one JSON message per WebSocket text frame.
 - Permission: `RECORD_AUDIO` requested with `rememberLauncherForActivityResult(RequestPermission())` when the
   card opens and listening is needed. Denied → status "Microphone permission needed" + button to open app
   settings (`Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)`), text input still works.
-- `POST_NOTIFICATIONS` (API 33+) requested once on first launch of the card/settings; only needed for reminders.
+- `POST_NOTIFICATIONS` (API 33+) requested once on first launch of the card/settings; needed for timers, alarms, reminders and tap-to-run actions.
 
 ---
 
@@ -274,15 +275,16 @@ the user text.)
 
 ## 8. Executing phone actions (`DeviceActions.kt`)
 
-`class DeviceActions(context)` with `fun execute(action: DeviceAction): String` returning a short result label
-(also used for the UI chips). Unknown/invalid → `"Unsupported: <type>"`; never throw out. Use application
+`class DeviceActions(context)` with `fun execute(action, userText): ActionResult`: a short result label (also used
+for the UI chips) and `done`, false when the action failed or still needs the user; the car screen puts ✓ only on
+done ones. Unknown/invalid → `"Unsupported: <type>"`; never throw out. Use application
 context; every `startActivity` needs `Intent.FLAG_ACTIVITY_NEW_TASK`; check `resolveActivity` / try-catch
 `ActivityNotFoundException` → `"No app found for <type>"`.
 
 | type | args | behavior |
 |---|---|---|
-| `set_timer` | `seconds` (number, 1..86400), `label` (optional string) | `Intent(AlarmClock.ACTION_SET_TIMER)` + `EXTRA_LENGTH` seconds + `EXTRA_MESSAGE` label + `EXTRA_SKIP_UI=true`. Result: `Timer set · <label or "Timer"> · <m:ss>`. |
-| `set_alarm` | `hour` 0..23, `minute` 0..59, `label` optional | `Intent(AlarmClock.ACTION_SET_ALARM)` + `EXTRA_HOUR`, `EXTRA_MINUTES`, `EXTRA_MESSAGE`, `EXTRA_SKIP_UI=true`. Result: `Alarm set · <label> · HH:mm`. |
+| `set_timer` | `seconds` (number, 1..86400), `label` (optional string) | In-app timer via `ClockAlarms` (§9a). Result, only once it is scheduled: `Timer set · <label or "Timer"> · <m:ss>`. |
+| `set_alarm` | `hour` 0..23, `minute` 0..59, `label` optional | In-app alarm via `ClockAlarms` (§9a) at the next occurrence. Result, only once it is scheduled: `Alarm set · <label> · HH:mm` (no label: `Alarm set · HH:mm`). |
 | `set_reminder` | `text` (string), one of `in_seconds`, `in_minutes`, `when_iso` (ISO-8601 local or with offset) | Compute trigger time > now (invalid/past → result "Reminder time is in the past"). Store + schedule via `Reminders` (§9). Result: `Reminder set · <text> · <local time>`. |
 | `cancel_reminders` | none | Only if the user's own words ask to cancel reminders (a cancel word followed by "reminder(s)" in the same clause, not inside "remind me to …"). Cancel all pending in-app reminders. Result: `Cleared <n> reminders`. |
 | `open_app` | `name` (string) | Find a launchable activity (MAIN/LAUNCHER) whose label equals (case-insensitive) then contains the name; launch it. Result: `Opened <label>` / `Couldn't find an app called <name>`. |
@@ -291,6 +293,16 @@ context; every `startActivity` needs `Intent.FLAG_ACTIVITY_NEW_TASK`; check `res
 | `flashlight` | `on` (boolean) | `CameraManager.setTorchMode(cameraId, on)` on the first camera with `FLASH_INFO_AVAILABLE`. Result `Flashlight on` / `Flashlight off` / `No flashlight`. |
 
 Numbers in JSON may arrive as `Int`, `Double` or String — coerce safely.
+
+**Background behaviour (since v0.5.2).** Android drops `startActivity` from a background app without an error (e.g.
+while only the car screen is in use), so a launch must not be reported as done there. `open_app`, `web_search` and
+`call` go through `ActivityLaunch`:
+- One of our activities is started (`AppVisibility`, lifecycle callbacks registered in `HermesVoiceApp`): launch and
+  return the result above. Process importance is no substitute: `CarMicService` and a bound car host raise it too.
+- Otherwise nothing is launched. A notification (channel `phone_actions`) "Tap to open <label>" / "Tap to search for
+  <query>" / "Tap to call <target>" carries the intent as its `PendingIntent.getActivity`, and the result is
+  `Open the phone and tap the notification to <open <label>|search for <query>|call <target>>`.
+- With notifications off: `Open Hermes Voice on the phone to <…> · notifications off`.
 
 ---
 
@@ -317,6 +329,26 @@ Numbers in JSON may arrive as `Int`, `Double` or String — coerce safely.
 
 ---
 
+## 9a. In-app timers and alarms (`ClockAlarms.kt`, `ClockStore.kt`, since v0.5.2)
+
+Built like reminders, because the system clock app is only reachable through an activity launch (see §8):
+- Prefs key `clock_alarms`: JSON array of `{id, kind: TIMER|ALARM, label, triggerAt}`, at most 50, changed only under
+  the lock of `ClockStore`. An entry that could not be armed is removed again and reported as
+  `Couldn't set the timer` / `Couldn't set the alarm`.
+- Timer: `now + seconds * 1000`, armed like a reminder (`setExactOrInexact`). While it runs, a silent ongoing
+  notification counts down (chronometer) with a **Cancel** action.
+- Alarm: the next time the wall clock shows `hour:minute` (today if still ahead, else tomorrow; no repeats), armed with
+  `AlarmManager.setAlarmClock`, or like a reminder if that throws.
+- `ClockReceiver` (not exported) gets `CLOCK_FIRE` and `CLOCK_STOP`, with the id as the intent's data. Fire: remove the
+  entry, then post a high-importance notification on channel `clock_ringing` (default alarm sound with alarm usage,
+  repeated until dismissed, removed after 10 min) with a **Stop** (timer) or **Dismiss** (alarm) action. Stop: remove
+  the entry, cancel its AlarmManager alarm and both notifications. Labels stay off the lock screen.
+- With notifications (or that channel) off, the result ends in ` · notifications off`: it cannot ring.
+- `Rearming` re-arms timers, alarms and reminders after boot and once per process at app start, off the main thread.
+  Overdue entries fire about a second later; ones overdue by more than 24 h are dropped.
+
+---
+
 ## 10. Manifest / resources
 
 `app/src/main/AndroidManifest.xml`:
@@ -331,7 +363,8 @@ Numbers in JSON may arrive as `Int`, `Double` or String — coerce safely.
   1. `android.intent.action.MAIN` + `android.intent.category.LAUNCHER`
   2. `android.intent.action.ASSIST` + `android.intent.category.DEFAULT`
 - `SettingsActivity`: `exported="false"`.
-- `ReminderReceiver`: `exported="false"`; `BootReceiver`: `exported="true"` with `android.intent.action.BOOT_COMPLETED`.
+- `<application android:name=".HermesVoiceApp">` (registers `AppVisibility`).
+- `ReminderReceiver`, `ClockReceiver`: `exported="false"`; `BootReceiver`: `exported="true"` with `android.intent.action.BOOT_COMPLETED`.
 
 Resources:
 - `res/values/strings.xml` (`app_name` = `Hermes Voice` + any UI strings), `res/values/themes.xml`:
@@ -367,7 +400,10 @@ WavEncoder.kt          pure WAV encoding
 Prompts.kt             prompt builder (§6)
 DeviceActionParser.kt  pure parser (§7)
 DeviceActions.kt       native action executor (§8)
-Reminders.kt           AlarmManager scheduling + ReminderReceiver + BootReceiver
+ActivityLaunch.kt      launch another app, or offer it as a tap-to-run notification in the background
+ClockAlarms.kt         in-app timers and alarms: scheduling, notifications, ClockReceiver (§9a)
+ClockStore.kt          the locked timer/alarm list and its time math (pure, JVM-tested)
+Reminders.kt           AlarmManager scheduling + ReminderReceiver + BootReceiver + Rearming
 ReminderStore.kt       the locked reminder list (pure, JVM-tested)
 SettingsStore.kt       SharedPreferences wrapper (§2) + URL helpers
 ```
@@ -376,7 +412,7 @@ Recording and playback (since v0.5.0): the stop token is created before "Listeni
 an early Stop counts. Cancelling a turn stops `AudioRecord` even while `read()` is blocked, and a new recording waits
 up to 1 s for the previous one to release the microphone. Recording holds transient-exclusive audio focus and a spoken
 reply transient-may-duck focus; losing focus ends the recording (discarded) or the speech (the text stays), and it is
-not requested again. A refused request (e.g. during a call) is logged and does not block recording or speech.
+not requested again. A `FocusHold` released before or while it is acquired never keeps focus. A refused request (e.g. during a call) is logged and does not block recording or speech.
 
 `VoiceViewModel` exposes `StateFlow<UiState>` with: phase, userText, replyText, actionResults (list),
 partialReply, error, canRetry, etc.; the mic level is a separate flow read only by the level bar. Keep the activity composable dumb.

@@ -18,7 +18,7 @@ import kotlin.concurrent.thread
 
 /**
  * Reminders persisted as JSON in [SettingsStore.remindersJson] and fired by AlarmManager into
- * [ReminderReceiver]. Alarms are re-armed on app start and after boot ([rescheduleAll]).
+ * [ReminderReceiver]. Alarms are re-armed on app start and after boot ([Rearming]).
  * [ReminderStore] owns the list.
  */
 object Reminders {
@@ -26,8 +26,6 @@ object Reminders {
     const val EXTRA_REMINDER_ID = "id"
     const val MAX_REMINDERS = 50
     const val MAX_TEXT_LENGTH = 200
-
-    private val rescheduledOnAppStart = AtomicBoolean(false)
 
     fun clampText(text: String): String = text.trim().take(MAX_TEXT_LENGTH)
 
@@ -52,7 +50,7 @@ object Reminders {
      * Re-arms every stored reminder; ones already due fire about a second from now. Not for the
      * main thread: it may make one system call per reminder.
      */
-    private fun rescheduleAll(context: Context) {
+    fun rescheduleAll(context: Context) {
         val appContext = context.applicationContext
         val now = System.currentTimeMillis()
         try {
@@ -63,23 +61,6 @@ object Reminders {
         } catch (e: Exception) {
             Log.w(LOG_TAG, "re-arming reminders failed: ${e.message}")
         }
-    }
-
-    /** [rescheduleAll] in the background; [onDone] runs on that thread afterwards. */
-    fun rescheduleInBackground(context: Context, onDone: () -> Unit = {}) {
-        val appContext = context.applicationContext
-        thread(name = "reminders-reschedule") {
-            try {
-                rescheduleAll(appContext)
-            } finally {
-                onDone()
-            }
-        }
-    }
-
-    /** Alarms outlive the activity, so once per process is enough. */
-    fun rescheduleOnAppStart(context: Context) {
-        if (rescheduledOnAppStart.compareAndSet(false, true)) rescheduleInBackground(context)
     }
 
     fun canPostNotifications(context: Context): Boolean {
@@ -111,24 +92,9 @@ object Reminders {
         manager.createNotificationChannel(channel)
     }
 
-    /** Exact alarm when allowed (Android 12+ may deny it), otherwise an inexact idle-safe one. */
     private fun scheduleAlarm(context: Context, id: String, triggerAt: Long) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val pendingIntent = reminderPendingIntent(context, id)
-        val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            alarmManager.canScheduleExactAlarms()
-        } else {
-            true
-        }
-        try {
-            if (canExact) {
-                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
-            } else {
-                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
-            }
-        } catch (_: SecurityException) {
-            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pendingIntent)
-        }
+        alarmManager.setExactOrInexact(triggerAt, reminderPendingIntent(context, id))
     }
 
     private fun reminderPendingIntent(context: Context, id: String): PendingIntent {
@@ -140,6 +106,43 @@ object Reminders {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+    }
+}
+
+/** Exact alarm when allowed (Android 12+ may deny it), otherwise an inexact idle-safe one. */
+internal fun AlarmManager.setExactOrInexact(triggerAt: Long, operation: PendingIntent) {
+    val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || canScheduleExactAlarms()
+    try {
+        if (canExact) {
+            setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
+        } else {
+            setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
+        }
+    } catch (_: SecurityException) {
+        setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, operation)
+    }
+}
+
+/** Re-arms the stored reminders, timers and alarms after a reboot or app start. */
+internal object Rearming {
+    private val doneOnAppStart = AtomicBoolean(false)
+
+    /** Off the main thread; [onDone] runs on that thread afterwards. */
+    fun inBackground(context: Context, onDone: () -> Unit = {}) {
+        val appContext = context.applicationContext
+        thread(name = "alarms-rearm") {
+            try {
+                ClockAlarms.rescheduleAll(appContext)
+                Reminders.rescheduleAll(appContext)
+            } finally {
+                onDone()
+            }
+        }
+    }
+
+    /** Alarms outlive the activity, so once per process is enough. */
+    fun onAppStart(context: Context) {
+        if (doneOnAppStart.compareAndSet(false, true)) inBackground(context)
     }
 }
 
@@ -187,7 +190,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
             val pending = goAsync()
-            Reminders.rescheduleInBackground(context, onDone = { pending.finish() })
+            Rearming.inBackground(context, onDone = { pending.finish() })
         }
     }
 }

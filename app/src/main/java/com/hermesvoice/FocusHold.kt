@@ -21,23 +21,36 @@ internal interface FocusRequester {
 internal class FocusHold(private val requester: FocusRequester) {
     private val lock = Any()
     private var acquired = false
+
+    /** [FocusRequester.request] has returned, so there is something to give back. */
+    private var requested = false
     private var released = false
     private var onLost: (() -> Unit)? = null
 
     fun acquire(onLost: () -> Unit) {
         synchronized(lock) {
-            if (acquired) return
+            if (acquired || released) return
             acquired = true
             this.onLost = onLost
         }
-        requester.request(::onChange)
+        try {
+            requester.request(::onChange)
+        } finally {
+            val releasedMeanwhile = synchronized(lock) {
+                requested = true
+                released
+            }
+            if (releasedMeanwhile) requester.abandon()
+        }
     }
 
+    /** Final, even before [acquire]. While the request is in flight, [acquire] gives it back. */
     fun release() {
         synchronized(lock) {
-            if (!acquired || released) return
+            if (released) return
             released = true
             onLost = null
+            if (!requested) return
         }
         requester.abandon()
     }
@@ -75,6 +88,7 @@ private class SystemFocusRequester(
     private val audioManager: AudioManager?,
     private val gain: Int,
 ) : FocusRequester {
+    @Volatile
     private var request: AudioFocusRequest? = null
 
     override fun request(onChange: (Int) -> Unit) {

@@ -189,6 +189,7 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
     // App state.
     override var sessionId: String by stringPref(KEY_SESSION_ID)
     var remindersJson: String by stringPref(KEY_REMINDERS, "[]")
+    var clockJson: String by stringPref(KEY_CLOCK, "[]")
     var askedNotificationPermission: Boolean by booleanPref(KEY_ASKED_NOTIFICATIONS, false)
 
     val hasAuth: Boolean
@@ -306,6 +307,7 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
         const val KEY_AUTO_LISTEN = "auto_listen"
         const val KEY_SESSION_ID = "session_id"
         const val KEY_REMINDERS = "reminders"
+        const val KEY_CLOCK = "clock_alarms"
         private const val KEY_ASKED_NOTIFICATIONS = "asked_notifications"
         private const val KEY_LEGACY_USERNAME = "username"
         private const val KEY_LEGACY_PASSWORD = "password"

@@ -107,7 +107,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         viewModel.settingsStore.clearLegacyAuthKeys()
-        Reminders.rescheduleOnAppStart(applicationContext)
+        Rearming.onAppStart(applicationContext)
         if (savedInstanceState == null) {
             updateAssistState(intent)
         } else {

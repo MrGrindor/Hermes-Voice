@@ -1,5 +1,7 @@
 package com.hermesvoice.car
 
+import com.hermesvoice.ActionResult
+
 /** Pure text helpers for the car screen (no Android dependencies, unit-tested). */
 object CarTexts {
     /** Max chars per row text line on the car screen. */
@@ -20,6 +22,10 @@ object CarTexts {
         val prefix = collapsed.substring(0, codePointSafeEnd(collapsed, max - 1)).trimEnd()
         return "$prefix…"
     }
+
+    /** The phone-action line of a turn; only actions that really happened get a check mark. */
+    fun actionSummary(results: List<ActionResult>): String =
+        results.joinToString(" · ") { if (it.done) "✓ ${it.text}" else it.text }
 
     /**
      * Splits [text] into at most [maxLines] lines of at most [maxChars] chars each. Lines break on

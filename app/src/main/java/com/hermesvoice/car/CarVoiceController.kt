@@ -261,7 +261,7 @@ class CarVoiceController(context: CarContext) {
         } else {
             emptyList()
         }
-        val actionSummary = results.joinToString(" · ")
+        val actionSummary = CarTexts.actionSummary(results)
 
         updateState {
             it.copy(

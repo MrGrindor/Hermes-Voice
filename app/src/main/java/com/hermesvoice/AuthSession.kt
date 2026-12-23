@@ -1,5 +1,6 @@
 package com.hermesvoice
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -7,7 +8,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
 /** The stored sign-in and the server it belongs to, read as one consistent unit. */
@@ -53,8 +53,22 @@ internal class RefreshGate(
     private val mutex = Mutex()
 
     suspend fun <T> run(refresh: suspend () -> T): T {
-        currentCoroutineContext().ensureActive()
-        return scope.async { mutex.withLock { refresh() } }.await()
+        // Waiting happens on the caller's coroutine: a cancelled waiter leaves the queue instead of
+        // sending a refresh nobody wants. Only the refresh itself is detached.
+        mutex.lock()
+        try {
+            currentCoroutineContext().ensureActive()
+        } catch (e: CancellationException) {
+            mutex.unlock()
+            throw e
+        }
+        return scope.async {
+            try {
+                refresh()
+            } finally {
+                mutex.unlock()
+            }
+        }.await()
     }
 
     companion object {

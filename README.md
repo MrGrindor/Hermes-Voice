@@ -24,14 +24,20 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
 
 | Action | Example utterance | What happens |
 |---|---|---|
-| `set_timer` | "Set a timer for 5 minutes for pasta" | `AlarmClock.ACTION_SET_TIMER` → system Clock timer |
-| `set_alarm` | "Set an alarm for 7:30" | `AlarmClock.ACTION_SET_ALARM` → system Clock alarm |
+| `set_timer` | "Set a timer for 5 minutes for pasta" | In-app timer (since v0.5.2): countdown notification with Cancel, rings with the alarm sound until stopped (10 min at most) |
+| `set_alarm` | "Set an alarm for 7:30" | In-app alarm (since v0.5.2) at the next 7:30, via `AlarmManager.setAlarmClock`; rings like a timer |
 | `set_reminder` | "Remind me in 20 minutes to check the oven" | In-app `AlarmManager` (exact, Doze-safe) → high-priority notification |
 | `cancel_reminders` | "Cancel all my reminders" | Clears pending in-app reminders |
 | `open_app` | "Open Spotify" | Launches the matching launcher activity |
 | `web_search` | "Search for the weather tomorrow" | Opens DuckDuckGo (`https://duckduckgo.com/?q=…`) in the browser |
 | `call` | "Call 555-1234" / "Call Mom" | Opens the dialer (`ACTION_DIAL`). Contact names need Contacts permission |
 | `flashlight` | "Turn on the flashlight" | `CameraManager.setTorchMode` |
+
+Timers and alarms no longer use the system Clock app: it can only be reached by launching an activity, which
+Android silently blocks while Hermes Voice is in the background (e.g. a request from the car screen). For the same
+reason `open_app`, `web_search` and `call` launch directly only while Hermes Voice is on the phone's screen;
+otherwise they post a notification to tap and say so ("Open the phone and tap the notification to open Spotify").
+Timers, alarms, reminders and these taps all need the **Notifications** permission.
 
 Other abilities come from Hermes itself (questions, research, calendar/email tools, notes, cron, …) — anything
 the agent can do, it can answer aloud.
@@ -78,7 +84,7 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
    or copy the APK to the phone and open it (GrapheneOS lets you install sideloaded APKs from Files).
 3. Make it the default assistant: **Settings → Apps → Default apps → Digital assistant app → Hermes Voice**.
    (The long-press-home / assistant gesture and the power-button assistant shortcut will now open it.)
-4. Grant permissions when asked: **Microphone** (voice input), **Notifications** (reminders), **Contacts**
+4. Grant permissions when asked: **Microphone** (voice input), **Notifications** (timers, alarms, reminders, tap-to-run actions), **Contacts**
    (optional, for "call <name>").
 5. Open **Hermes Voice** (or the assistant gesture) → gear icon → enter **Server URL** (use the gateway's
    public URL, e.g. `https://<machine>.<tailnet>.ts.net`, when one is configured) → tap **Connect**. The
@@ -157,7 +163,8 @@ to Hermes from the car screen.
   refreshed only when the text changes, scrolling up line by line in long replies). The three-row layout (status, You, Hermes) stays within an
   800×480 pane without scrolling.
 - **Phone actions**: device actions requested by Hermes (timers, reminders, alarms, etc.) execute on the phone
-  and are summarized on the car screen as a second line on the Hermes row (`✓ Timer set · Pasta · 2:00`).
+  and are summarized on the car screen as a second line on the Hermes row (`✓ Timer set · Pasta · 2:00`). Only actions that
+  really happened get the ✓; opening apps, searches and calls need a tap on the phone's notification instead.
 - **Host allowlist**: release builds accept only the verified release signing certificates for **AARE**
   (`net.prototux.aare`, v1.6.0), **Gearslip** (`app.seb3thehacker.gearslip`) and **myCar**
   (`io.github.sirionero.mycar`) plus Google's Android Auto / Android Automotive hosts (from the Car App
@@ -181,16 +188,16 @@ to Hermes from the car screen.
   or `.local` require `https://`. OkHttp automatic redirects (`followRedirects` and `followSslRedirects`) are
   disabled so requests are never silently downgraded or re-POSTed.
 - **Token storage & disconnect**: no password is stored in the app. OAuth bearer access/refresh tokens,
-  account label, saved conversation id and pending reminders are stored unencrypted in the app's private
+  account label, saved conversation id and pending reminders, timers and alarms are stored unencrypted in the app's private
   `SharedPreferences` (accepted; sandboxed by Android, `android:allowBackup="false"`, and excluded from cloud
   backup and device-to-device transfer via `data_extraction_rules.xml`). Tokens refresh automatically.
   **Disconnect** removes tokens from the device only — the gateway has no revoke endpoint for native tokens,
   so previously issued tokens expire on their own TTL.
-- **Lock-screen & temp-file hygiene**: reminder and sign-in notifications use `VISIBILITY_PRIVATE` with
+- **Lock-screen & temp-file hygiene**: reminder, timer, alarm, phone-action and sign-in notifications use `VISIBILITY_PRIVATE` with
   generic public lock-screen text; account labels/emails are not written to logs; TTS audio temp files are
   deleted when playback finishes or errors.
 - **Prompt-injection & device-action limits**: model-emitted `hermes-device` actions are validated and bounded
-  (at most 5 actions per reply, duplicates dropped, numeric ranges clamped, reminders capped at 50 entries and
+  (at most 5 actions per reply, duplicates dropped, numeric ranges clamped, reminders, and timers plus alarms, capped at 50 entries and
   200 characters, unknown types ignored). `cancel_reminders` only runs when the user's actual utterance asks to
   cancel reminders ("remind me to cancel my gym membership" does not), `call` only opens the dialer (never places a call), and `web_search` always opens a fixed
   URL-encoded DuckDuckGo URL. Other device actions (timers, alarms, reminders, opening apps, flashlight) still
@@ -220,12 +227,13 @@ export PATH="$JAVA_HOME/bin:$PATH"
   process awake during browser sign-in), `AuthSession`
   (token refresh), `HermesHttp` (shared OkHttp clients), `HermesClient` (sign-in + audio HTTP), `GatewayTurnRunner` / `GatewayTurn` (one agent turn over the WebSocket JSON-RPC),
   `VoiceRecorder` / `RecordingControl` / `FocusHold` / `VoiceEndpointer` / `PcmFrameAssembler` / `WavEncoder`
-  (audio), `Prompts`, `DeviceActionParser`, `DeviceActions`, `Reminders` (+ `ReminderReceiver`,
+  (audio), `Prompts`, `DeviceActionParser`, `DeviceActions`, `ActivityLaunch` (launch or tap-to-run notification),
+  `ClockAlarms` (+ `ClockReceiver`) and `ClockStore` (timers and alarms), `Reminders` (+ `ReminderReceiver`,
   `BootReceiver`), `ReminderStore`, `SettingsStore`.
 - Tests: JVM unit tests covering PKCE / authorize URLs / loopback callback parsing & server (incl. state
   validation), device-action guards and parser (blocks, cap/dedupe, malformed/deep JSON, CRLF, unclosed
   fences), WAV header, VAD end-pointing (incl. scattered noise), PCM frame assembly for short reads, URL
-  normalisation/cleartext policy, prompt contents, token refresh races, the reminder store, recording stop/hand-over
+  normalisation/cleartext policy, prompt contents, token refresh races, the reminder and timer/alarm stores, alarm times, recording stop/hand-over
   and audio focus bookkeeping.
 - Release signing: configure your own release keystore in `keystore.properties` (gitignored — never commit the keystore or passwords). Keep it safe — losing it means future updates cannot install over yours.
 - Emulator notes (for headless CI-like testing): use an AOSP `default;x86_64` image. Without KVM, run
@@ -240,6 +248,9 @@ export PATH="$JAVA_HOME/bin:$PATH"
   local and works offline once set).
 - Device actions depend on the agent emitting the `hermes-device` block; occasionally a model may phrase a
   confirmation without emitting it (the reply still appears).
-- Reminders are stored in the app (not synced to a calendar); they survive reboot via `BootReceiver`.
+- Reminders, timers and alarms are stored in the app (not synced to a calendar or shown in the Clock app); they
+  survive reboot via `BootReceiver`, but only ring once the phone has been unlocked after the reboot.
+- A pending alarm cannot be listed or cancelled in the app yet (a running timer can, from its notification), and it
+  keeps its moment in time when the phone changes time zone.
 - Voice output is one clip per reply (not sentence-streamed); there is no barge-in while speaking.
 - Opening an app or the dialer moves the phone away from the assistant card; press Back to return to it.

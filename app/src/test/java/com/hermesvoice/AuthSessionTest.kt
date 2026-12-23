@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -147,5 +148,39 @@ class AuthSessionTest {
         answer.complete(rotated)
         runCurrent()
         assertEquals("refresh2", settings.auth().refreshToken)
+    }
+
+    @Test
+    fun aWaiterCancelledInTheQueueSendsNoRefreshLater() = runTest {
+        val gate = gate()
+        val answer = CompletableDeferred<RawResponse>()
+        val holder = async { runCatching { session(gate) { answer.await() }.fresh() } }
+        runCurrent()
+        val waiter = launch { session(gate) { rotated }.fresh() }
+        runCurrent()
+        waiter.cancel()
+        runCurrent()
+        assertTrue(waiter.isCompleted)
+
+        // The sign-in still needs a refresh after this, so a leftover waiter would send one.
+        answer.complete(RawResponse(503, false, ""))
+        runCurrent()
+        assertTrue(holder.await().isFailure)
+        assertEquals(1, requests.size)
+
+        assertEquals("access2", session(gate) { rotated }.fresh().accessToken)
+        assertEquals(2, requests.size)
+    }
+
+    @Test
+    fun anAlreadyCancelledCallerLeavesTheGateOpen() = runTest {
+        val gate = gate()
+        launch {
+            cancel()
+            session(gate) { rotated }.fresh()
+        }
+        runCurrent()
+        assertTrue(requests.isEmpty())
+        assertEquals("access2", session(gate) { rotated }.fresh().accessToken)
     }
 }
