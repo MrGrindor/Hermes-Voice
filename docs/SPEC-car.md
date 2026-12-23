@@ -265,3 +265,31 @@ cd hermes-voice && ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:asse
 ```
 Report: files added/changed, exact test counts from app/build/test-results/testDebugUnitTest/*.xml,
 APK paths, and anything ambiguous or skipped.
+
+## AARE host (v0.4.2)
+
+AARE (prototux/AARE, GPL-3.0) is a complete open-source Android Auto client; we do not modify it.
+Its Car App Library host already implements `IAppHost.openMicrophone` (car mic to `CarAudioRecord`
+apps) and its `Assistants.query` lists every non-navigation Car App Library app (including this
+app) as a choosable "assistant with a car app": *On the car screen, with the car's microphone*.
+
+When the steering-wheel voice button / rail mic button is pressed for such an assistant, AARE
+starts the car-app session with `Intent(Intent.ACTION_VOICE_COMMAND).setComponent(service)`
+(`CarRuntime.assistant()` → `connect(intent)` → `ICarApp.onAppCreate(..., intent)`), and the
+library delivers that intent to `Session.onCreateScreen(intent)`. `HermesCarSession` therefore:
+- calls `controller.startListening()` when `intent.action == Intent.ACTION_VOICE_COMMAND` on
+  create, and
+- overrides `onNewIntent(intent)`: same action while the phase is not LISTENING → `startListening()`
+  (AARE sends a new intent for a second press while idle; while listening, AARE's press stops the
+  mic instead).
+
+`arrays.xml` lists AARE's release cert: `63ef0de1db2c09bb7fb25ce7ea4adc3538af423b885278b59df2889c7f18286f,net.prototux.aare`
+(AARE v1.6.0 APK, sha256 75d5a677…4f281 verified against its published SHA256SUMS).
+
+AARE's in-app **Preview car screen** runs the real car UI on the phone and gives hosted apps the
+phone's microphone through the same host mic path — used to verify on a test phone (Android 17):
+voice button → tile auto-listens (Car mic foreground service OFF, audio focus held by
+com.hermesvoice as USAGE_ASSISTANT), spoken phrase transcribed via Hermes STT, turn answered.
+
+Note: AARE, Gearslip and myCar all declare `android.car.permission.TEMPLATE_RENDERER`, so only one
+of them can be installed on a phone at a time (INSTALL_FAILED_DUPLICATE_PERMISSION).

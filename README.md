@@ -106,12 +106,22 @@ closes automatically 6 s after a spoken exchange.
 Examples: *"Set a timer for 10 minutes"*, *"Set an alarm for 6:45 am"*, *"Remind me in an hour to call the
 dentist"*, *"Open Spotify"*, *"Search for a recipe for lentil soup"*, *"Turn off the flashlight"*.
 
-## Car (Gearslip / myCar / Android Auto)
+## Car (AARE / Gearslip / myCar / Android Auto)
 
 Starting in **v0.4.0**, Hermes Voice includes a Car App Library templated tile (**Hermes**) so you can talk
 to Hermes from the car screen.
 
-- **Where to find it**: open the car launcher (e.g. **Gearslip → Apps → Hermes**, or **myCar**).
+- **AARE (v0.4.2, recommended)**: [AARE](https://github.com/prototux/AARE) hosts template apps and serves
+  the **car microphone** to any `CarAudioRecord` app, and its **Voice assistant** setting can pick **Hermes**
+  ("On the car screen, with the car's microphone"). The steering-wheel voice button (or the rail's mic
+  button) then launches the Hermes tile with `Intent.ACTION_VOICE_COMMAND`, which makes the tile **start
+  listening immediately** (`HermesCarSession.onCreateScreen` / `onNewIntent`): one button press → car mic →
+  Hermes → spoken reply, plus phone timers/reminders. No patch, no Settings toggle. AARE's in-app **Preview
+  car screen** gives hosted apps the phone's microphone, so the whole flow can be tried without a car.
+  Verified on a test phone (AARE 1.6.0 preview): the rail mic button opened the tile in *Listening…*, a spoken
+  phrase was transcribed correctly and answered, with the Car mic switch off.
+- **Where to find it**: open the car launcher (e.g. **AARE → Apps → Hermes**, **Gearslip → Apps → Hermes**,
+  or **myCar**). With AARE the voice button also opens it directly (see above).
 - **Voice input**: tap **Talk** to record (and **Stop** to finish early, or **Talk** while Hermes is speaking
   to barge in), or **New chat** to start a fresh conversation.
   - **Car microphone (preferred, v0.4.1)**: when the Car App host lends the car's own microphone through
@@ -130,11 +140,14 @@ to Hermes from the car screen.
   Replies are always read aloud in the car.
 - **Phone actions**: device actions requested by Hermes (timers, reminders, alarms, etc.) execute on the phone
   and are summarized on the car screen as a second line on the Hermes row (`✓ Timer set · Pasta · 2:00`).
-- **Host allowlist**: release builds accept only the verified release signing certificates for **Gearslip**
-  (`app.seb3thehacker.gearslip`) and **myCar** (`io.github.sirionero.mycar`) plus Google's Android Auto /
-  Android Automotive hosts (from the Car App Library's sample allowlist) listed in
-  `app/src/main/res/values/arrays.xml`. Debug builds accept all Car App hosts
-  (`HostValidator.ALLOW_ALL_HOSTS_VALIDATOR`) for development and test harnesses.
+- **Host allowlist**: release builds accept only the verified release signing certificates for **AARE**
+  (`net.prototux.aare`, v1.6.0), **Gearslip** (`app.seb3thehacker.gearslip`) and **myCar**
+  (`io.github.sirionero.mycar`) plus Google's Android Auto / Android Automotive hosts (from the Car App
+  Library's sample allowlist) listed in `app/src/main/res/values/arrays.xml`. Debug builds accept all Car
+  App hosts (`HostValidator.ALLOW_ALL_HOSTS_VALIDATOR`) for development and test harnesses.
+  *Note*: AARE, Gearslip and myCar all declare `android.car.permission.TEMPLATE_RENDERER`, so Android
+  refuses to install two of them side by side on one phone (`INSTALL_FAILED_DUPLICATE_PERMISSION`) — pick
+  one host per phone.
 
 ## Security & privacy
 

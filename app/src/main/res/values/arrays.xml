@@ -8,6 +8,9 @@
         <item>4cc56ebdd13a54d260eca9b7e2b2ae6b30e2f225bfda8f508f0709edf084948b,app.seb3thehacker.gearslip</item>
         <!-- myCar release signing certificate (SirioNero/MyCar) -->
         <item>e477a4794b984927360e9ae4a31e87cb08a26c54e0e27e4334116d1c7cdccc31,io.github.sirionero.mycar</item>
+        <!-- AARE release signing certificate (prototux/AARE, v1.6.0): its host serves the car
+             microphone to CarAudioRecord apps and runs an assistant's car app from the voice button. -->
+        <item>63ef0de1db2c09bb7fb25ce7ea4adc3538af423b885278b59df2889c7f18286f,net.prototux.aare</item>
         <!-- Google's Android Auto host (com.google.android.projection.gearhead), from the Car App
              Library's published sample allowlist; Android Auto only lists Play-installed apps anyway. -->
         <item>fdb00c43dbde8b51cb312aa81d3b5fa17713adb94b28f598d77f8eb89daceedf,com.google.android.projection.gearhead</item>
