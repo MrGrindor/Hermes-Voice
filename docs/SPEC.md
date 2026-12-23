@@ -193,12 +193,17 @@ Note the gateway is fine with one JSON message per WebSocket text frame.
 - Implement a **pure** `VoiceEndpointer` class (no Android types) so it is unit-testable:
   - inputs: `onFrame(frame: ShortArray): Decision` returning `CONTINUE`, `DONE` (speech followed by enough
     silence), or `NO_SPEECH_TIMEOUT`; plus `elapsedMs`.
-  - constants: frame length 100 ms, speech threshold RMS ≈ 800 (configurable constructor params),
+  - constants: frame length 100 ms, default speech threshold RMS ≈ 800 (configurable constructor params),
     silence to stop ≈ 1200 ms after speech was heard, min speech duration ≈ 300 ms, no-speech timeout 6000 ms,
     max recording 15000 ms.
   - silence before speech doesn't count; once speech was seen, continuous silence ≥ silenceToStop ends recording;
     reaching max duration always ends (`DONE` if speech was seen, else `NO_SPEECH_TIMEOUT`).
   - RMS = sqrt(mean(sample²)) over the frame.
+  - adaptive level (v0.4.8, same as the car path): `VoiceRecorder` passes an `AdaptiveSpeechLevel`, so the
+    threshold follows the noise floor of the last 3 s (`floor * 3` to start speech, `floor * 2` to continue it,
+    both clamped to 50..800) and a 300 ms run below 800 RMS must also vary by at least 1.7x, so steady noise is
+    not speech. The fixed 800 applies without an `AdaptiveSpeechLevel` and while the floor is still unknown.
+    Details in `SPEC-car.md` → *Quiet car microphone*.
 - `WavEncoder.encode(pcm: ShortArray, sampleRate: Int = 16000): ByteArray` → 44-byte RIFF/WAVE header
   (PCM, mono, 16-bit, little-endian) + little-endian samples. Pure Kotlin, unit-testable.
 - Permission: `RECORD_AUDIO` requested with `rememberLauncherForActivityResult(RequestPermission())` when the

@@ -60,7 +60,7 @@ class VoiceRecorder {
             return@withContext RecordingResult.Error("Could not start microphone")
         }
 
-        val endpointer = VoiceEndpointer()
+        val endpointer = VoiceEndpointer(adaptiveLevel = AdaptiveSpeechLevel())
         val assembler = PcmFrameAssembler(CHUNK_SAMPLES)
         val chunks = ArrayList<ShortArray>()
         var totalSamples = 0

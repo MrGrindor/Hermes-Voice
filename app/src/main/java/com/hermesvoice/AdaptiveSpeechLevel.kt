@@ -1,8 +1,8 @@
 package com.hermesvoice
 
 /**
- * Speech level for a microphone of unknown gain (the car's), from the noise floor of the last few
- * seconds. Pure; fed one frame RMS at a time.
+ * Speech level for a microphone of unknown gain (the car's or the phone's), from the noise floor of
+ * the last few seconds. Pure; fed one frame RMS at a time.
  *
  * The floor is the lowest level that two consecutive frames stayed at or under within
  * [windowFrames], so a single dropout frame cannot pull it down in a noisy cabin. The threshold is

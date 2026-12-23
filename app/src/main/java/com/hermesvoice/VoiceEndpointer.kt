@@ -4,7 +4,8 @@ import kotlin.math.sqrt
 
 /**
  * Decides from frame levels when an utterance has ended. By default speech is anything at or above
- * [speechThresholdRms]; with [adaptiveLevel] (car microphone) that level follows the noise floor.
+ * [speechThresholdRms]; with [adaptiveLevel] (car and phone microphones) that level follows the
+ * noise floor.
  */
 class VoiceEndpointer(
     val frameMs: Long = 100L,

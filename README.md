@@ -142,7 +142,8 @@ to Hermes from the car screen.
     `adb logcat -s AareMic AareCarApp HermesVoice`; Hermes logs one `car mic: …` summary line per attempt
     (bytes, peak, outcome). Details in `docs/SPEC-car.md` → *AARE car microphone in a real car*.
   - **Quiet car microphones (v0.4.7)**: speech detection on the car microphone adapts to the stream's noise
-    floor, so quiet car mics are heard too; steady road noise alone does not count as speech.
+    floor, so quiet car mics are heard too; steady road noise alone does not count as speech. Since v0.4.8
+    the phone recorder (phone app and phone-mic fallback) picks up quiet speech the same way.
 - **Connection & replies**: reuses the phone app's Hermes connection (same OAuth tokens and session). Connect
   once in **Hermes Voice → Settings → Connect** on the phone and grant Microphone permission there first.
   Replies are always read aloud in the car.

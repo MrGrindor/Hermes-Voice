@@ -167,4 +167,51 @@ class AdaptiveSpeechLevelTest {
         assertEquals(400.0, level.floorRms!!, 0.0)
         assertEquals(800.0, level.thresholdRms, 0.0)
     }
+
+    // Phone path: VoiceRecorder feeds every frame, leading silence included, to the endpointer.
+
+    private fun phoneEndpointer() = VoiceEndpointer(adaptiveLevel = AdaptiveSpeechLevel())
+
+    /** Feeds [levels] until a decision other than CONTINUE. */
+    private fun VoiceEndpointer.feedAll(levels: List<Int>): Decision {
+        for (rms in levels) {
+            val d = onFrame(frame(rms))
+            if (d != Decision.CONTINUE) return d
+        }
+        return Decision.CONTINUE
+    }
+
+    @Test
+    fun phoneQuietClipsAreSpeech() {
+        val roomTone = listOf(0, 12, 20, 8, 15, 20, 5, 18, 11, 20)
+        for (lead in listOf(List(10) { 0 }, roomTone)) {
+            for (clip in listOf(minus18, minus24)) {
+                val ep = phoneEndpointer()
+                assertEquals(Decision.CONTINUE, ep.feedAll(lead))
+                assertFalse(ep.speechDetected)
+                assertEquals(Decision.CONTINUE, ep.feedAll(clip))
+                assertTrue(ep.speechDetected)
+                assertEquals(Decision.DONE, ep.feedAll(List(12) { 0 }))
+            }
+        }
+    }
+
+    @Test
+    fun phoneSteadyNoiseTimesOut() {
+        for (noise in listOf(300, 600)) {
+            val ep = phoneEndpointer()
+            assertEquals(Decision.CONTINUE, ep.feedAll(List(59) { noise }))
+            assertEquals(Decision.NO_SPEECH_TIMEOUT, ep.onFrame(frame(noise)))
+            assertFalse(ep.speechDetected)
+        }
+    }
+
+    @Test
+    fun phoneQuietRoomToneTimesOut() {
+        // Varies far more than 1.7x, but stays under the 50 RMS minimum threshold.
+        val ep = phoneEndpointer()
+        assertEquals(Decision.CONTINUE, ep.feedAll(List(59) { listOf(0, 12, 45, 8, 20, 40)[it % 6] }))
+        assertEquals(Decision.NO_SPEECH_TIMEOUT, ep.onFrame(frame(20)))
+        assertFalse(ep.speechDetected)
+    }
 }

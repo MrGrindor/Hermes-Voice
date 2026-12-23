@@ -382,8 +382,8 @@ The gateway's STT transcribes the same clips correctly at -12, -18, -24 and -30 
 never gets there, so intelligible audio was thrown away. Upstream AARE 1.6.0 was **not** modified: the
 earlier mic-order hypothesis was wrong for this car.
 
-**Fix** (car microphone only; the phone recorder keeps the fixed 800 RMS). `CarMicRecorder` gives its
-`VoiceEndpointer` an `AdaptiveSpeechLevel`:
+**Fix**. `CarMicRecorder` gives its `VoiceEndpointer` an `AdaptiveSpeechLevel` (since v0.4.8 the phone's
+`VoiceRecorder`, also the car's phone-mic fallback, does the same; its leading silence counts as time):
 - **Floor**: over the last 3 s of 100 ms frames, the lowest value of max(two neighbouring frames), so a
   single dropout frame is ignored. The leading near-silent frames that are dropped from the recording
   feed the floor too, but still do not count as endpointer time.
