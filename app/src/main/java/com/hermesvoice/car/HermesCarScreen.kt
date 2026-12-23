@@ -6,6 +6,7 @@ import androidx.car.app.model.Action
 import androidx.car.app.model.ActionStrip
 import androidx.car.app.model.CarColor
 import androidx.car.app.model.CarIcon
+import androidx.car.app.model.Header
 import androidx.car.app.model.Pane
 import androidx.car.app.model.PaneTemplate
 import androidx.car.app.model.Row
@@ -33,14 +34,12 @@ class HermesCarScreen(
         })
     }
 
-    @Suppress("DEPRECATION")
     override fun onGetTemplate(): Template {
         val state = controller.state
         val paneBuilder = Pane.Builder()
 
-        // Row 1: Status
-        val statusRow = Row.Builder()
-            .setTitle(statusLabel(state))
+        // Row 1: status
+        val statusRow = Row.Builder().setTitle(statusLabel(state))
         val hasExchange = state.userText.isNotBlank() ||
             state.replyText.isNotBlank() ||
             state.actionText.isNotBlank()
@@ -51,71 +50,107 @@ class HermesCarScreen(
                 else -> ""
             }
         }
-        if (statusDetail.isNotBlank()) {
-            CarScreenTexts.addFittedTexts(statusRow, statusDetail)
-        }
+        addFittedTexts(statusRow, statusDetail)
         paneBuilder.addRow(statusRow.build())
 
         // Row 2: You
         if (state.userText.isNotBlank()) {
-            val youRow = Row.Builder()
-                .setTitle(carContext.getString(R.string.car_row_you))
-            CarScreenTexts.addFittedTexts(youRow, state.userText)
+            val youRow = Row.Builder().setTitle(carContext.getString(R.string.car_row_you))
+            addFittedTexts(youRow, state.userText)
             paneBuilder.addRow(youRow.build())
         }
 
         // Row 3: Hermes (+ the phone-action result as its second line). Keeping the exchange to
         // three rows matters: on an 800x480 car screen a fourth row falls below the fold and
-        // Gearslip's pane does not scroll.
-        if (state.replyText.isNotBlank() || state.actionText.isNotBlank()) {
-            val hermesRow = Row.Builder()
-                .setTitle(carContext.getString(R.string.car_row_hermes))
+        // Gearslip's pane does not scroll. No leading row images for the same reason.
+        // While speaking, the row shows live captions: the part of the reply already spoken.
+        val hermesText = if (state.phase == CarPhase.SPEAKING && state.spokenText.isNotBlank()) {
+            state.spokenText
+        } else {
+            state.replyText
+        }
+        if (hermesText.isNotBlank() || state.actionText.isNotBlank()) {
+            val hermesRow = Row.Builder().setTitle(carContext.getString(R.string.car_row_hermes))
             val done = if (state.actionText.isNotBlank()) "✓ ${state.actionText}" else ""
-            when {
-                state.replyText.isNotBlank() && done.isNotEmpty() -> {
-                    hermesRow.addText(CarTexts.fit(state.replyText, CarScreenTexts.LINE_MAX))
-                    hermesRow.addText(CarTexts.fit(done, CarScreenTexts.LINE_MAX))
-                }
-                state.replyText.isNotBlank() -> CarScreenTexts.addFittedTexts(hermesRow, state.replyText)
-                else -> hermesRow.addText(CarTexts.fit(done, CarScreenTexts.LINE_MAX))
+            if (hermesText.isNotBlank() && done.isNotEmpty()) {
+                addFittedTexts(hermesRow, hermesText, maxLines = 1)
+                addFittedTexts(hermesRow, done, maxLines = 1)
+            } else if (hermesText.isNotBlank()) {
+                addFittedTexts(hermesRow, hermesText)
+            } else {
+                addFittedTexts(hermesRow, done, maxLines = 1)
             }
             paneBuilder.addRow(hermesRow.build())
         }
 
-        val talkTitle = if (state.phase == CarPhase.LISTENING) {
-            carContext.getString(R.string.car_stop)
-        } else {
-            carContext.getString(R.string.car_talk)
-        }
-        val micIcon = CarIcon.Builder(
-            IconCompat.createWithResource(carContext, R.drawable.ic_stat_voice)
-        ).setTint(CarColor.DEFAULT).build()
-
-        val talkActionBuilder = Action.Builder()
-            .setTitle(talkTitle)
-            .setIcon(micIcon)
-            .setOnClickListener { controller.onTalk() }
-        if (carContext.carAppApiLevel >= 5) {
-            talkActionBuilder.setEnabled(state.phase != CarPhase.THINKING)
-        }
-        // PaneTemplate.setActionStrip validates against ACTIONS_CONSTRAINTS_SIMPLE (max 1 custom
+        // PaneTemplate validates its action strip against ACTIONS_CONSTRAINTS_SIMPLE (max 1 custom
         // title), so placing two titled actions there throws IllegalArgumentException at runtime.
-        // Put the primary Talk/Stop button on the Pane body and keep "New chat" in the ActionStrip.
-        paneBuilder.addAction(talkActionBuilder.build())
+        // Put the primary Talk/Stop button on the Pane body and the single "New chat" action in
+        // the header's end action (API 7+, mirrored into the strip) or the legacy ActionStrip.
+        paneBuilder.addAction(talkAction(state))
 
         val newChatAction = Action.Builder()
             .setTitle(carContext.getString(R.string.car_new_chat))
+            .setIcon(icon(R.drawable.ic_car_new_chat))
             .setOnClickListener { controller.newConversation() }
             .build()
 
-        val actionStrip = ActionStrip.Builder()
-            .addAction(newChatAction)
+        val title = carContext.getString(R.string.car_title)
+        val paneTemplate = PaneTemplate.Builder(paneBuilder.build())
+        if (carContext.carAppApiLevel >= 7) {
+            paneTemplate.setHeader(
+                Header.Builder()
+                    .setTitle(title)
+                    .setStartHeaderAction(Action.APP_ICON)
+                    .build()
+            )
+        } else {
+            setLegacyTitle(paneTemplate, title)
+        }
+        // "New chat" stays in the legacy ActionStrip even with a Header: setHeader() mirrors the
+        // header's end actions into the strip, and AARE 1.6.0 draws header end actions *and* the
+        // strip, so an end header action would appear twice there. An empty header end list plus
+        // the one strip action shows once on every host.
+        setLegacyActionStrip(paneTemplate, newChatAction)
+        return paneTemplate.build()
+    }
+
+    /** Pre-API-7 hosts understand only this header API; deprecated in the library. */
+    @Suppress("DEPRECATION")
+    private fun setLegacyTitle(builder: PaneTemplate.Builder, title: String) {
+        builder.setTitle(title)
+    }
+
+    /** The single titled action a PaneTemplate allows in its strip (deprecated in the library). */
+    @Suppress("DEPRECATION")
+    private fun setLegacyActionStrip(builder: PaneTemplate.Builder, newChat: Action) {
+        builder.setActionStrip(ActionStrip.Builder().addAction(newChat).build())
+    }
+
+    private fun talkAction(state: CarUiState): Action {
+        val listening = state.phase == CarPhase.LISTENING
+        val builder = Action.Builder()
+            .setTitle(carContext.getString(if (listening) R.string.car_stop else R.string.car_talk))
+            .setIcon(icon(if (listening) R.drawable.ic_car_stop else R.drawable.ic_car_mic))
+            .setOnClickListener { controller.onTalk() }
+        if (listening) {
+            // Pane body actions (ACTIONS_CONSTRAINTS_BODY_WITH_PRIMARY_ACTION) may carry a
+            // background colour without being primary.
+            builder.setBackgroundColor(CarColor.RED)
+        }
+        if (carContext.carAppApiLevel >= 5) {
+            builder.setEnabled(state.phase != CarPhase.THINKING)
+        }
+        return builder.build()
+    }
+
+    private fun icon(resId: Int): CarIcon =
+        CarIcon.Builder(IconCompat.createWithResource(carContext, resId))
+            .setTint(CarColor.DEFAULT)
             .build()
 
-        return PaneTemplate.Builder(paneBuilder.build())
-            .setTitle(carContext.getString(R.string.car_title))
-            .setActionStrip(actionStrip)
-            .build()
+    private fun addFittedTexts(row: Row.Builder, text: String, maxLines: Int = CarTexts.ROW_LINES_MAX) {
+        CarTexts.lines(text, CarTexts.LINE_MAX, maxLines).forEach { row.addText(it) }
     }
 
     private fun statusLabel(state: CarUiState): String {
@@ -138,38 +173,5 @@ class HermesCarScreen(
             }
         }
         return carContext.getString(resId)
-    }
-}
-
-private object CarScreenTexts {
-    const val LINE_MAX = 78
-
-    fun addFittedTexts(row: Row.Builder, raw: String) {
-        val collapsed = CarTexts.collapse(raw)
-        if (collapsed.isEmpty()) return
-        if (collapsed.length <= LINE_MAX) {
-            row.addText(CarTexts.fit(collapsed, LINE_MAX))
-            return
-        }
-
-        var maxEnd = 0
-        while (maxEnd < collapsed.length) {
-            val cp = collapsed.codePointAt(maxEnd)
-            val count = Character.charCount(cp)
-            if (maxEnd + count > LINE_MAX) break
-            maxEnd += count
-        }
-
-        val spaceIdx = collapsed.lastIndexOf(' ', startIndex = (maxEnd - 1).coerceAtLeast(0))
-        val splitAt = if (spaceIdx > 0) spaceIdx else maxEnd
-        val first = collapsed.substring(0, splitAt).trimEnd()
-        val remainder = collapsed.substring(splitAt).trimStart()
-
-        if (first.isNotEmpty()) {
-            row.addText(CarTexts.fit(first, LINE_MAX))
-        }
-        if (remainder.isNotEmpty()) {
-            row.addText(CarTexts.fit(remainder, LINE_MAX))
-        }
     }
 }

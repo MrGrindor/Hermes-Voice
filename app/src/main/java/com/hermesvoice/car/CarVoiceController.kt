@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.car.app.CarContext
 import androidx.core.content.ContextCompat
@@ -41,6 +43,8 @@ data class CarUiState(
     val actionText: String = "",
     val note: String = "",
     val hint: String = "",
+    /** Live caption while SPEAKING: the part of [replyText] already spoken; "" otherwise. */
+    val spokenText: String = "",
 )
 
 class CarVoiceController(context: CarContext) {
@@ -73,6 +77,8 @@ class CarVoiceController(context: CarContext) {
     private var previousJob: Job? = null
     private val playerLock = Any()
     private var activePlayer: MediaPlayer? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var captionTicker: Runnable? = null
 
     fun onTalk() {
         when (state.phase) {
@@ -129,6 +135,7 @@ class CarVoiceController(context: CarContext) {
                 actionText = "",
                 note = "",
                 hint = HINT_READY,
+                spokenText = "",
             )
         }
 
@@ -222,6 +229,7 @@ class CarVoiceController(context: CarContext) {
                 replyText = "",
                 actionText = "",
                 note = "",
+                spokenText = "",
             )
         }
 
@@ -245,11 +253,11 @@ class CarVoiceController(context: CarContext) {
         }
 
         if (parsed.text.isNotBlank()) {
-            updateState { it.copy(phase = CarPhase.SPEAKING) }
+            updateState { it.copy(phase = CarPhase.SPEAKING, spokenText = "") }
             playTtsSafely(parsed.text)
         }
 
-        updateState { it.copy(phase = CarPhase.IDLE) }
+        updateState { it.copy(phase = CarPhase.IDLE, spokenText = "") }
     }
 
     private suspend fun playTtsSafely(text: String) {
@@ -271,7 +279,7 @@ class CarVoiceController(context: CarContext) {
         }
 
         try {
-            playAudioFile(tempFile)
+            playAudioFile(tempFile, text)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -279,42 +287,39 @@ class CarVoiceController(context: CarContext) {
         }
     }
 
-    private suspend fun playAudioFile(file: File) = suspendCancellableCoroutine<Unit> { cont ->
+    /**
+     * Plays [file] and keeps [CarUiState.spokenText] in step with playback. Runs on the main
+     * thread, so the player callbacks and the caption ticker share the main looper.
+     */
+    private suspend fun playAudioFile(file: File, text: String) = suspendCancellableCoroutine<Unit> { cont ->
         val player = MediaPlayer()
         synchronized(playerLock) {
             activePlayer?.let { releaseQuietly(it) }
             activePlayer = player
         }
 
-        fun deleteTempFileQuietly() {
+        fun releaseOwned() {
+            stopCaptionTicker()
+            synchronized(playerLock) {
+                if (activePlayer === player) {
+                    activePlayer = null
+                }
+            }
+            releaseQuietly(player)
             try {
                 file.delete()
             } catch (_: Exception) {
             }
         }
 
-        fun cleanupAndResume() {
-            synchronized(playerLock) {
-                if (activePlayer === player) {
-                    activePlayer = null
-                }
-            }
-            releaseQuietly(player)
-            deleteTempFileQuietly()
+        fun finish() {
+            releaseOwned()
             if (cont.isActive) {
                 cont.resume(Unit)
             }
         }
 
-        cont.invokeOnCancellation {
-            synchronized(playerLock) {
-                if (activePlayer === player) {
-                    activePlayer = null
-                }
-            }
-            releaseQuietly(player)
-            deleteTempFileQuietly()
-        }
+        cont.invokeOnCancellation { releaseOwned() }
 
         try {
             player.setAudioAttributes(
@@ -324,22 +329,48 @@ class CarVoiceController(context: CarContext) {
                     .build()
             )
             player.setDataSource(file.absolutePath)
-            player.setOnCompletionListener { cleanupAndResume() }
+            player.setOnCompletionListener { finish() }
             player.setOnErrorListener { _, _, _ ->
-                cleanupAndResume()
+                finish()
                 true
             }
             player.setOnPreparedListener { mp ->
                 if (cont.isActive) {
                     mp.start()
+                    startCaptionTicker(mp, text)
                 } else {
-                    cleanupAndResume()
+                    finish()
                 }
             }
             player.prepareAsync()
         } catch (_: Exception) {
-            cleanupAndResume()
+            finish()
         }
+    }
+
+    private fun startCaptionTicker(player: MediaPlayer, text: String) {
+        stopCaptionTicker()
+        val ticker = object : Runnable {
+            override fun run() {
+                if (captionTicker !== this) return
+                val caption = try {
+                    CarTexts.spokenPrefix(text, player.currentPosition, player.duration)
+                } catch (_: IllegalStateException) {
+                    return // player already released
+                }
+                if (state.phase == CarPhase.SPEAKING && caption != state.spokenText) {
+                    updateState { it.copy(spokenText = caption) }
+                }
+                mainHandler.postDelayed(this, CAPTION_TICK_MS)
+            }
+        }
+        captionTicker = ticker
+        ticker.run()
+    }
+
+    private fun stopCaptionTicker() {
+        captionTicker?.let { mainHandler.removeCallbacks(it) }
+        captionTicker = null
     }
 
     fun newConversation() {
@@ -351,6 +382,7 @@ class CarVoiceController(context: CarContext) {
                 userText = "",
                 replyText = "",
                 actionText = "",
+                spokenText = "",
                 note = NOTE_NEW_CONVERSATION,
                 hint = if (!settings.isConfigured) HINT_NOT_CONNECTED else HINT_READY,
             )
@@ -360,10 +392,12 @@ class CarVoiceController(context: CarContext) {
     fun cancelActive() {
         cancelActiveJobAndPlayback()
         recorder.requestStopEarly()
+        carMicRecorder?.requestStopEarly()
         updateState {
             it.copy(
                 phase = CarPhase.IDLE,
                 note = "",
+                spokenText = "",
             )
         }
     }
@@ -385,6 +419,7 @@ class CarVoiceController(context: CarContext) {
     }
 
     private fun stopPlayback() {
+        stopCaptionTicker()
         val toRelease = synchronized(playerLock) {
             val current = activePlayer
             activePlayer = null
@@ -419,6 +454,7 @@ class CarVoiceController(context: CarContext) {
         private const val LOG_TAG = "HermesVoice"
         private const val JOIN_TIMEOUT_MS = 400L
         private const val TTS_FILE_PREFIX = "cartts_"
+        private const val CAPTION_TICK_MS = 250L
         const val HINT_NOT_CONNECTED =
             "Not connected — open Hermes Voice on your phone → Settings → Connect, then reopen Hermes."
         const val HINT_READY = "Tap Talk and ask Hermes."

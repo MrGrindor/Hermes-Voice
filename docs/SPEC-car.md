@@ -293,3 +293,21 @@ com.hermesvoice as USAGE_ASSISTANT), spoken phrase transcribed via Hermes STT, t
 
 Note: AARE, Gearslip and myCar all declare `android.car.permission.TEMPLATE_RENDERER`, so only one
 of them can be installed on a phone at a time (INSTALL_FAILED_DUPLICATE_PERMISSION).
+
+## UI polish & live captions (v0.4.3)
+
+- `CarTexts.lines(text, maxChars, maxLines)` (pure, tested) replaces the screen's private text splitter;
+  `CarTexts.spokenPrefix(text, positionMs, durationMs)` gives the word-boundary prefix of the reply to
+  show at a playback position.
+- `CarUiState.spokenText` (set only while SPEAKING): `CarVoiceController` runs a 250 ms main-looper
+  caption ticker during TTS playback (started when the MediaPlayer starts, stopped on completion,
+  error, release, cancellation, barge-in and screen stop/close; state updates only when the caption
+  text changes). The Hermes row shows `spokenText` while SPEAKING (falls back to `replyText`).
+- `HermesCarScreen`: API >= 7 uses `Header` (title + `Action.APP_ICON` start action); older hosts use
+  the deprecated `setTitle`. "New chat" stays in the deprecated `ActionStrip` even with a Header:
+  the library mirrors header end actions into the strip, and AARE 1.6.0 draws header end actions plus
+  the strip (its main branch fixed that with `ifEmpty`), so an end header action shows twice there.
+  Pane action: mic icon + "Talk", stop-square icon + "Stop" with `CarColor.RED` background while
+  listening (pane body actions allow a background colour). No leading row images (height on 800x480).
+- Verified in AARE 1.6.0 preview on a test phone: header + app icon + one New chat + red Stop.
+  Caption timing on a real host (250 ms refresh) and 800x480 height across hosts still need a car test.

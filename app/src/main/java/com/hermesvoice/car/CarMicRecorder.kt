@@ -72,7 +72,7 @@ class CarMicRecorder(
         audioManager?.requestAudioFocus(focusRequest)
 
         val endpointer = VoiceEndpointer()
-        val assembler = PcmFrameAssembler(VoiceRecorderConstants.CHUNK_SAMPLES)
+        val assembler = PcmFrameAssembler(CHUNK_SAMPLES)
         val chunks = ArrayList<ShortArray>()
         var totalSamples = 0
         var anyBytes = false
@@ -174,7 +174,7 @@ class CarMicRecorder(
         return out
     }
 
-    private object VoiceRecorderConstants {
+    private companion object {
         const val CHUNK_SAMPLES = 1600 // 100 ms at 16 kHz
     }
 }

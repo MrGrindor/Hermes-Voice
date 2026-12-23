@@ -138,6 +138,11 @@ to Hermes from the car screen.
 - **Connection & replies**: reuses the phone app's Hermes connection (same OAuth tokens and session). Connect
   once in **Hermes Voice → Settings → Connect** on the phone and grant Microphone permission there first.
   Replies are always read aloud in the car.
+- **Look & live captions (v0.4.3)**: on car API 7+ the screen has a header with the app icon, and
+  Talk/Stop/New chat have their own icons (Stop turns red while listening). While Hermes speaks the reply,
+  the Hermes row shows the words as they are spoken (word-by-word captions synced to the TTS audio,
+  refreshed only when the text changes). The three-row layout (status, You, Hermes) stays within an
+  800×480 pane without scrolling.
 - **Phone actions**: device actions requested by Hermes (timers, reminders, alarms, etc.) execute on the phone
   and are summarized on the car screen as a second line on the Hermes row (`✓ Timer set · Pasta · 2:00`).
 - **Host allowlist**: release builds accept only the verified release signing certificates for **AARE**
