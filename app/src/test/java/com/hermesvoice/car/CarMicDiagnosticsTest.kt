@@ -108,6 +108,10 @@ class CarMicDiagnosticsTest {
                 "samples=1600, firstByte=850 ms, peak=40, maxRms=40, speech=false, endpointer=none",
             line,
         )
+        assertEquals(
+            "$line, floor=17, threshold=50",
+            s.summary("NoSpeech, silent stream", 8012, false, "none", "no sound within 8000 ms", 16.6, 50.0),
+        )
         val none = CarMicStats().summary("Unavailable", 3, false, "none", "")
         assertTrue(none, none.contains("firstByte=none"))
         assertFalse(none, none.contains("()"))

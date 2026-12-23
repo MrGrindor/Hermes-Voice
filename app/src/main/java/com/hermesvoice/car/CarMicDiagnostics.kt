@@ -89,7 +89,16 @@ class CarMicStats {
     val silent: Boolean
         get() = peak < SILENT_PEAK
 
-    fun summary(outcome: String, durationMs: Long, speechDetected: Boolean, decision: String, reason: String): String =
+    /** [floorRms] / [thresholdRms]: what the adaptive speech level settled on; left out when unknown. */
+    fun summary(
+        outcome: String,
+        durationMs: Long,
+        speechDetected: Boolean,
+        decision: String,
+        reason: String,
+        floorRms: Double? = null,
+        thresholdRms: Double? = null,
+    ): String =
         buildString {
             append("car mic: ").append(outcome)
             if (reason.isNotEmpty()) append(" (").append(reason).append(')')
@@ -101,6 +110,8 @@ class CarMicStats {
             append(", maxRms=").append(maxRms.roundToLong())
             append(", speech=").append(speechDetected)
             append(", endpointer=").append(decision)
+            if (floorRms != null) append(", floor=").append(floorRms.roundToLong())
+            if (thresholdRms != null) append(", threshold=").append(thresholdRms.roundToLong())
         }
 
     companion object {

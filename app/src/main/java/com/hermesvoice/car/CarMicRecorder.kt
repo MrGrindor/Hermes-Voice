@@ -11,6 +11,7 @@ import android.util.Log
 import androidx.car.app.CarContext
 import androidx.car.app.media.CarAudioRecord
 import androidx.core.content.ContextCompat
+import com.hermesvoice.AdaptiveSpeechLevel
 import com.hermesvoice.PcmFrameAssembler
 import com.hermesvoice.RecordingResult
 import com.hermesvoice.VoiceEndpointer
@@ -49,7 +50,11 @@ sealed class CarMicOutcome {
  * [CarMicWatch] bounds the wait in wall-clock time (no sound within 8 s, bytes stopping for 3 s,
  * 30 s overall) and unblocks the pipe read by stopping the recording.
  *
- * Each recording logs one summary line (byte/sample counts, peak, max RMS, outcome; never audio).
+ * Car microphones differ widely in gain, so the speech level adapts to the stream's noise floor
+ * ([AdaptiveSpeechLevel]); the dropped leading silence still counts towards that floor.
+ *
+ * Each recording logs one summary line (byte/sample counts, peak, max RMS, outcome, noise floor and
+ * speech threshold; never audio).
  */
 class CarMicRecorder(
     private val carContext: CarContext,
@@ -64,6 +69,7 @@ class CarMicRecorder(
     /** Per-recording facts for the log line, filled in by [recordFrom]. */
     private class Diag {
         val stats = CarMicStats()
+        val level = AdaptiveSpeechLevel()
         var decision = "none"
         var reason = ""
         var speechDetected = false
@@ -115,6 +121,8 @@ class CarMicRecorder(
                     speechDetected = diag.speechDetected,
                     decision = diag.decision,
                     reason = diag.reason,
+                    floorRms = diag.level.floorRms,
+                    thresholdRms = diag.level.floorRms?.let { diag.level.thresholdRms },
                 ),
             )
         }
@@ -127,7 +135,7 @@ class CarMicRecorder(
         onLevel: (Float) -> Unit,
     ): CarMicOutcome = coroutineScope {
         val stats = diag.stats
-        val endpointer = VoiceEndpointer()
+        val endpointer = VoiceEndpointer(adaptiveLevel = diag.level)
         val assembler = PcmFrameAssembler(CHUNK_SAMPLES)
         val decoder = Pcm16LeDecoder()
         val watch = CarMicWatch(startMs)
@@ -271,8 +279,12 @@ class CarMicRecorder(
 
                     if (!watch.soundStarted) {
                         // Leading silence (the car's mic starting up): not counted against the
-                        // driver; the watchdog bounds the wait for the first sound.
-                        if (framePeak < CarMicStats.SILENT_PEAK) continue
+                        // driver; the watchdog bounds the wait for the first sound. It does
+                        // tell the noise floor.
+                        if (framePeak < CarMicStats.SILENT_PEAK) {
+                            diag.level.observe(rms)
+                            continue
+                        }
                         watch.onSound(now)
                     }
                     chunks.add(frame)

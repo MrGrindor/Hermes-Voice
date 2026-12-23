@@ -365,6 +365,37 @@ summary line (above). **What to check:**
    → silent stream; `peak` in the hundreds with `speech=false` → a live but quiet mic (phone far away).
 4. AARE's *Car microphone for phone apps* (Shizuku) shares the same car mic and the same refusal.
 
+### Quiet car microphone (adaptive threshold) (v0.4.7)
+
+**Reproduction.** test phone + AARE 1.6.0 + AARE's headless desktop head unit, playing a TTS clip
+("Set a timer for five minutes.") as the car's microphone, with Hermes Voice 0.4.6:
+
+| Clip level | Peak | Max frame RMS | 0.4.6 |
+|---|---|---|---|
+| full | 12720 | 2867 | `Recorded`, `speech=true`, turn ran |
+| -18 dB | 1601 | 361 | `NoSpeech`, `speech=false` |
+| -24 dB | 803 | 181 | `NoSpeech`, `speech=false` |
+
+The gateway's STT transcribes the same clips correctly at -12, -18, -24 and -30 dB.
+
+**Root cause.** `VoiceEndpointer` needed 300 ms at or above an absolute 800 RMS. A quiet car microphone
+never gets there, so intelligible audio was thrown away. Upstream AARE 1.6.0 was **not** modified: the
+earlier mic-order hypothesis was wrong for this car.
+
+**Fix** (car microphone only; the phone recorder keeps the fixed 800 RMS). `CarMicRecorder` gives its
+`VoiceEndpointer` an `AdaptiveSpeechLevel`:
+- **Floor**: over the last 3 s of 100 ms frames, the lowest value of max(two neighbouring frames), so a
+  single dropout frame is ignored. The leading near-silent frames that are dropped from the recording
+  feed the floor too, but still do not count as endpointer time.
+- **Threshold**: `clamp(floor * 3, 50, 800)` to start speech. Once speech is detected,
+  `clamp(floor * 2, 50, 800)` decides what continues it, so a long quiet sentence is not cut short.
+- **Variation**: a 300 ms run counts as speech if it is all at or above 800 RMS (as before) or its level
+  varies by at least 1.7x, as syllables do. This keeps steady noise that sets in after a digitally silent
+  microphone start from counting as speech while the floor is still catching up.
+
+All timings are unchanged. The `car mic: …` log line ends with `floor=<rms>, threshold=<rms>` (the start
+threshold at the end of the recording), left out when fewer than two frames arrived.
+
 ## UI polish & live captions (v0.4.3)
 
 - `CarTexts.lines(text, maxChars, maxLines)` (pure, tested) replaces the screen's private text splitter;

@@ -2,6 +2,10 @@ package com.hermesvoice
 
 import kotlin.math.sqrt
 
+/**
+ * Decides from frame levels when an utterance has ended. By default speech is anything at or above
+ * [speechThresholdRms]; with [adaptiveLevel] (car microphone) that level follows the noise floor.
+ */
 class VoiceEndpointer(
     val frameMs: Long = 100L,
     val speechThresholdRms: Double = 800.0,
@@ -9,6 +13,7 @@ class VoiceEndpointer(
     val minSpeechMs: Long = 300L,
     val noSpeechTimeoutMs: Long = 6000L,
     val maxDurationMs: Long = 15000L,
+    private val adaptiveLevel: AdaptiveSpeechLevel? = null,
 ) {
     enum class Decision {
         CONTINUE,
@@ -29,10 +34,17 @@ class VoiceEndpointer(
         elapsedMs += frameMs
         val rms = computeRms(frame)
 
-        if (rms >= speechThresholdRms) {
+        adaptiveLevel?.observe(rms)
+        val threshold = when {
+            adaptiveLevel == null -> speechThresholdRms
+            speechDetected -> adaptiveLevel.releaseThresholdRms
+            else -> adaptiveLevel.thresholdRms
+        }
+
+        if (rms >= threshold) {
             speechMs += frameMs
             continuousSilenceMs = 0L
-            if (speechMs >= minSpeechMs) {
+            if (speechMs >= minSpeechMs && isSpeechRun()) {
                 speechDetected = true
             }
         } else {
@@ -54,6 +66,9 @@ class VoiceEndpointer(
         }
         return Decision.CONTINUE
     }
+
+    private fun isSpeechRun(): Boolean = adaptiveLevel == null ||
+        adaptiveLevel.isSpeechRun((speechMs / frameMs).toInt(), (minSpeechMs / frameMs).toInt())
 
     companion object {
         fun computeRms(frame: ShortArray): Double {
