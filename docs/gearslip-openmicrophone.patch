@@ -1,0 +1,150 @@
+--- a/gearslip/src/main/java/app/seb3thehacker/gearslip/host/CarAppConnection.kt
++++ b/gearslip/src/main/java/app/seb3thehacker/gearslip/host/CarAppConnection.kt
+@@ -14,6 +14,7 @@
+ import android.os.Handler
+ import android.os.IBinder
+ import android.os.Looper
++import android.os.ParcelFileDescriptor
+ import android.view.Surface
+ import androidx.car.app.CarAppService
+ import androidx.car.app.CarContext
+@@ -25,6 +26,9 @@
+ import androidx.car.app.ICarApp
+ import androidx.car.app.ICarHost
+ import androidx.car.app.IOnDoneCallback
++import androidx.car.app.media.CarAudioCallback
++import androidx.car.app.media.OpenMicrophoneRequest
++import androidx.car.app.media.OpenMicrophoneResponse
+ import androidx.car.app.model.Template
+ import androidx.car.app.model.TemplateWrapper
+ import androidx.car.app.ISurfaceCallback
+@@ -40,9 +44,19 @@
+ import androidx.car.app.serialization.Bundleable
+ import androidx.car.app.versioning.CarAppApiLevels
+ import app.seb3thehacker.gearslip.GearslipLog
++import app.seb3thehacker.gearslip.audio.CarMic
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.StateFlow
+ import kotlinx.coroutines.flow.asStateFlow
++import java.io.IOException
++import java.util.concurrent.atomic.AtomicBoolean
++import kotlin.concurrent.thread
++import kotlin.math.PI
++import kotlin.math.sin
++
++/** Debug harness hook (CarPreviewActivity --ez fakemic true): lend an app a 440 Hz tone when no car microphone exists. */
++@Volatile
++var debugFakeMicTone: Boolean = false
+ 
+ /**
+  * Speaks the Car App Library's host half, so a templated app can be rendered by Gearslip.
+@@ -691,7 +705,98 @@
+         override fun dismissAlert(alertId: Int) {
+             main.post { app.seb3thehacker.gearslip.car.CarAlerts.dismiss(owner, alertId) }
+         }
+-        override fun openMicrophone(request: Bundleable?): Bundleable? = null
++
++        /**
++         * Lends the car's own microphone to a templated app (the Car App Library's CarAudioRecord).
++         * Gearslip already captures 16 kHz mono PCM from the car for its own assistant
++         * (audio/CarMic.kt); this pipes those samples to the app through a ParcelFileDescriptor
++         * and stops when either side lets go. Null means no usable car microphone, and the app
++         * falls back to its own microphone.
++         */
++        override fun openMicrophone(request: Bundleable?): Bundleable? {
++            val mic = CarMic.current
++            val tone = mic == null && debugFakeMicTone
++            if (mic == null && !tone) {
++                GearslipLog.i("host: app asked for the microphone, but no car microphone is available")
++                return null
++            }
++            if (mic != null && !mic.start()) {
++                GearslipLog.i("host: app asked for the microphone, but the car's cannot record")
++                return null
++            }
++            val req = runCatching { request?.get() as? OpenMicrophoneRequest }.getOrNull()
++            val pipe = try {
++                ParcelFileDescriptor.createReliablePipe()
++            } catch (e: IOException) {
++                mic?.stop()
++                GearslipLog.w("host: could not open the microphone pipe: ${e.message}")
++                return null
++            }
++            val readEnd = pipe[0]
++            val writeEnd = pipe[1]
++            val stopped = AtomicBoolean(false)
++            val response = OpenMicrophoneResponse.Builder(
++                CarAudioCallback { stopped.set(true) },
++            ).setCarMicrophoneDescriptor(readEnd).build()
++            GearslipLog.i("host: microphone open -> piping the ${if (tone) "bench tone" else "car microphone"} to the app")
++            thread(name = "gearslip-mic") {
++                try {
++                    ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { out ->
++                        if (tone) streamTone(out, stopped) else streamCarMic(mic!!, out, stopped)
++                    }
++                } catch (_: IOException) {
++                    // the app closed its end of the pipe
++                } finally {
++                    stopped.set(true)
++                    mic?.stop()
++                    runCatching { readEnd.close() }
++                    runCatching { req?.carAudioCallbackDelegate?.onStopRecording() }
++                    GearslipLog.i("host: microphone closed")
++                }
++            }
++            return Bundleable.create(response)
++        }
++    }
++
++    /** Writes the car microphone's little-endian PCM to the pipe until the app stops or the mic goes quiet forever. */
++    private fun streamCarMic(mic: CarMic, out: java.io.OutputStream, stopped: AtomicBoolean) {
++        val buffer = ByteArray(4096)
++        while (!stopped.get()) {
++            val chunk = mic.read(200) ?: continue
++            var n = 0
++            for (sample in chunk) {
++                buffer[n++] = (sample.toInt() and 0xFF).toByte()
++                buffer[n++] = (sample.toInt() shr 8).toByte()
++                if (n == buffer.size) {
++                    out.write(buffer, 0, n)
++                    n = 0
++                }
++            }
++            if (n > 0) out.write(buffer, 0, n)
++        }
++    }
++
++    /** Debug harness stand-in for the car microphone: a steady 440 Hz tone at 16 kHz mono, 16-bit LE. */
++    private fun streamTone(out: java.io.OutputStream, stopped: AtomicBoolean) {
++        val rate = 16_000
++        val samples = ShortArray(rate / 25)
++        val buffer = ByteArray(samples.size * 2)
++        var phase = 0.0
++        while (!stopped.get()) {
++            for (i in samples.indices) {
++                samples[i] = (sin(phase) * 8000).toInt().toShort()
++                phase += 2.0 * PI * 440.0 / rate
++                if (phase > 2.0 * PI) phase -= 2.0 * PI
++                buffer[2 * i] = (samples[i].toInt() and 0xFF).toByte()
++                buffer[2 * i + 1] = (samples[i].toInt() shr 8).toByte()
++            }
++            out.write(buffer, 0, buffer.size)
++            try {
++                Thread.sleep(40)
++            } catch (_: InterruptedException) {
++                return
++            }
++        }
+     }
+ 
+     private val _trip = MutableStateFlow<androidx.car.app.navigation.model.Trip?>(null)
+--- a/gearslip/src/debug/java/app/seb3thehacker/gearslip/CarPreviewActivity.kt
++++ b/gearslip/src/debug/java/app/seb3thehacker/gearslip/CarPreviewActivity.kt
+@@ -61,6 +61,7 @@
+         GearslipLog.init(this)
+         CarSettings.init(this)
+         CarEnvironment.start(this)
++        app.seb3thehacker.gearslip.host.debugFakeMicTone = intent.getBooleanExtra("fakemic", false)
+ 
+         val w = intent.getIntExtra("w", 800)
+         val h = intent.getIntExtra("h", 480)

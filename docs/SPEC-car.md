@@ -202,18 +202,26 @@ Add: `car_app_label` = "Hermes", `car_title` = "Hermes", `car_talk` = "Talk", `c
 Other hint/note strings may be built in code.
 
 ## Mic (important)
-Do NOT use `CarAudioRecord`. Gearslip's and myCar's template hosts return `null` from
-`IAppHost.openMicrophone`, so the car microphone is not available to Car App Library apps there.
-Use the existing `VoiceRecorder` (phone microphone, 16 kHz, VAD) — the phone is in the car.
+Two microphone paths, tried in this order (v0.4.1):
 
-### Background microphone rule (added after review)
-Android 11+ gives a background app silence from `AudioRecord` unless a microphone-type foreground
-service is running, and such a service only gets audio if it was started while the app was in the
-foreground. A car app tap cannot grant that. So `CarMicService` (foregroundServiceType
-`microphone`, permission `FOREGROUND_SERVICE_MICROPHONE`) is switched on from the phone UI
-(Settings → **Car mic**), and `CarVoiceController.startListening()` refuses to record (state
-ERROR + hint `Car mic is off — open Hermes Voice on your phone → Settings → turn on Car mic,
-then tap Talk.`) unless `CarMicService.active`.
+1. **Car microphone** — `CarMicRecorder` uses `CarAudioRecord` (Car App Library car API 5+, needs the
+   `androidx.car.app:app-projected` artifact). A host that implements `IAppHost.openMicrophone` pipes the
+   car's 16 kHz mono PCM through a `ParcelFileDescriptor`; the recorder reads it, runs the same
+   `PcmFrameAssembler` + `VoiceEndpointer`, and records from the car's microphone with **no phone
+   microphone and no foreground-service toggle**. When the host returns `null` (or the first read
+   returns end-of-stream) the outcome is `CarMicOutcome.Unavailable`.
+2. **Phone microphone fallback** — `VoiceRecorder` (existing 16 kHz VAD recorder). Android 11+ only
+   lets a background app record through `AudioRecord` while a microphone-type foreground service is
+   already running, and such a service only gets audio if started while the app was in the foreground
+   (a car screen tap cannot grant that). So `CarMicService` (foregroundServiceType `microphone`,
+   permission `FOREGROUND_SERVICE_MICROPHONE`) is switched on from the phone UI (Settings → **Car
+   mic**); without it the tile shows *Car mic off*.
+
+Gearslip upstream returns `null` from `openMicrophone`; `docs/gearslip-openmicrophone.patch` implements
+it there (piping `audio/CarMic.kt`'s PCM into a pipe and handing the read end to the app) plus a
+debug-harness tone hook (`CarPreviewActivity --ez fakemic true`). Tested on a test phone: with the patched
+host the tile records from the car-mic pipe with the Car mic toggle **off**; with the unpatched host it
+falls back to the *Car mic off* hint. The real car microphone itself still needs a car test.
 
 ## Implementation notes (deviations from the first draft of this spec)
 - `Talk`/`Stop` is a **Pane body action** (`Pane.Builder.addAction`), not in the ActionStrip:
@@ -232,6 +240,10 @@ then tap Talk.`) unless `CarMicService.active`.
   (400 ms) join of a cancelled job, and `ensureActive()` after the blocking agent turn, so a
   cancelled turn holds neither "Listening…" nor a stale state update. Car TTS temp files use the
   `cartts_` prefix so the phone app's `tts_` cleanup cannot delete them.
+- Exchange rows are kept to three (Status, You, Hermes + action result as the Hermes row's
+  second line) and the idle hint is hidden once an exchange exists: on an 800x480 car screen a
+  fourth row falls below the fold and Gearslip's pane does not scroll (seen in the CarPreview
+  harness on the test phone).
 
 ## Tests
 Add `app/src/test/java/com/hermesvoice/car/CarTextsTest.kt` (JUnit4) covering: short text unchanged,

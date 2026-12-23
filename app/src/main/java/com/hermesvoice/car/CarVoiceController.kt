@@ -44,11 +44,17 @@ data class CarUiState(
 )
 
 class CarVoiceController(context: CarContext) {
+    private val carContext = context
     private val appContext = context.applicationContext
     private val settings = SettingsStore(appContext)
     private val client = HermesClient(settings)
     private val recorder = VoiceRecorder()
     private val deviceActions = DeviceActions(appContext)
+    private val carMicRecorder: CarMicRecorder? by lazy {
+        // CarAudioRecord is car API 5+. Take the car's own microphone when the host offers one;
+        // only fall back to the phone microphone (and its foreground-service rule) when it doesn't.
+        if (carContext.carAppApiLevel >= 5) CarMicRecorder(carContext, appContext) else null
+    }
     private val scope = CoroutineScope(
         SupervisorJob() +
             Dispatchers.Main.immediate +
@@ -70,7 +76,10 @@ class CarVoiceController(context: CarContext) {
 
     fun onTalk() {
         when (state.phase) {
-            CarPhase.LISTENING -> recorder.requestStopEarly()
+            CarPhase.LISTENING -> {
+                recorder.requestStopEarly()
+                carMicRecorder?.requestStopEarly()
+            }
             CarPhase.THINKING -> Unit
             CarPhase.SPEAKING -> {
                 cancelActiveJobAndPlayback()
@@ -108,19 +117,6 @@ class CarVoiceController(context: CarContext) {
             }
             return
         }
-        if (!CarMicService.active) {
-            // Android gives a background app silence from AudioRecord unless the microphone
-            // foreground service is already running (started from the phone while in front).
-            cancelActiveJobAndPlayback()
-            updateState {
-                it.copy(
-                    phase = CarPhase.ERROR,
-                    hint = HINT_CAR_MIC_OFF,
-                    note = "",
-                )
-            }
-            return
-        }
 
         cancelActiveJobAndPlayback()
         val jobToJoin = previousJob
@@ -143,7 +139,26 @@ class CarVoiceController(context: CarContext) {
                 withTimeoutOrNull(JOIN_TIMEOUT_MS) { jobToJoin.join() }
             }
             try {
-                when (val result = recorder.record()) {
+                // The car's own microphone first (CarAudioRecord): no phone microphone, no
+                // foreground-service toggle. Only when the host has none does the phone
+                // microphone come in - and Android only gives a background app sound from it
+                // while the microphone foreground service is already running.
+                val carOutcome = carMicRecorder?.record()
+                val result = if (carOutcome is CarMicOutcome.Result) {
+                    carOutcome.result
+                } else if (!CarMicService.active) {
+                    updateState {
+                        it.copy(
+                            phase = CarPhase.ERROR,
+                            hint = HINT_CAR_MIC_OFF,
+                            note = "",
+                        )
+                    }
+                    return@launch
+                } else {
+                    recorder.record()
+                }
+                when (result) {
                     is RecordingResult.NoSpeech -> {
                         updateState {
                             it.copy(

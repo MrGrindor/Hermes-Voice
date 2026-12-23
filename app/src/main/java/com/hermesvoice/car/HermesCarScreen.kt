@@ -41,8 +41,15 @@ class HermesCarScreen(
         // Row 1: Status
         val statusRow = Row.Builder()
             .setTitle(statusLabel(state))
+        val hasExchange = state.userText.isNotBlank() ||
+            state.replyText.isNotBlank() ||
+            state.actionText.isNotBlank()
         val statusDetail = state.note.ifBlank {
-            if (state.phase == CarPhase.IDLE || state.phase == CarPhase.ERROR) state.hint else ""
+            when {
+                state.phase == CarPhase.ERROR -> state.hint
+                state.phase == CarPhase.IDLE && !hasExchange -> state.hint
+                else -> ""
+            }
         }
         if (statusDetail.isNotBlank()) {
             CarScreenTexts.addFittedTexts(statusRow, statusDetail)
@@ -57,20 +64,22 @@ class HermesCarScreen(
             paneBuilder.addRow(youRow.build())
         }
 
-        // Row 3: Hermes
-        if (state.replyText.isNotBlank()) {
+        // Row 3: Hermes (+ the phone-action result as its second line). Keeping the exchange to
+        // three rows matters: on an 800x480 car screen a fourth row falls below the fold and
+        // Gearslip's pane does not scroll.
+        if (state.replyText.isNotBlank() || state.actionText.isNotBlank()) {
             val hermesRow = Row.Builder()
                 .setTitle(carContext.getString(R.string.car_row_hermes))
-            CarScreenTexts.addFittedTexts(hermesRow, state.replyText)
+            val done = if (state.actionText.isNotBlank()) "✓ ${state.actionText}" else ""
+            when {
+                state.replyText.isNotBlank() && done.isNotEmpty() -> {
+                    hermesRow.addText(CarTexts.fit(state.replyText, CarScreenTexts.LINE_MAX))
+                    hermesRow.addText(CarTexts.fit(done, CarScreenTexts.LINE_MAX))
+                }
+                state.replyText.isNotBlank() -> CarScreenTexts.addFittedTexts(hermesRow, state.replyText)
+                else -> hermesRow.addText(CarTexts.fit(done, CarScreenTexts.LINE_MAX))
+            }
             paneBuilder.addRow(hermesRow.build())
-        }
-
-        // Row 4: Actions
-        if (state.actionText.isNotBlank()) {
-            val doneRow = Row.Builder()
-                .setTitle(carContext.getString(R.string.car_row_done))
-            CarScreenTexts.addFittedTexts(doneRow, state.actionText)
-            paneBuilder.addRow(doneRow.build())
         }
 
         val talkTitle = if (state.phase == CarPhase.LISTENING) {
@@ -133,7 +142,7 @@ class HermesCarScreen(
 }
 
 private object CarScreenTexts {
-    private const val LINE_MAX = 78
+    const val LINE_MAX = 78
 
     fun addFittedTexts(row: Row.Builder, raw: String) {
         val collapsed = CarTexts.collapse(raw)

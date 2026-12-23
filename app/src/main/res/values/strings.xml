@@ -24,5 +24,4 @@
     <string name="car_status_error">Error</string>
     <string name="car_row_you">You</string>
     <string name="car_row_hermes">Hermes</string>
-    <string name="car_row_done">Done</string>
 </resources>
