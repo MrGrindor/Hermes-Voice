@@ -3,11 +3,12 @@ package com.hermesvoice
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import okhttp3.Response
@@ -32,26 +33,33 @@ internal class GatewayTimeouts(
     val stopMs: Long = 2_000L,
 )
 
-/** Runs one prompt turn per call, each over its own gateway WebSocket. */
+/**
+ * Runs one prompt turn per call, each over its own gateway WebSocket. Only this class's own timeouts
+ * become a [HermesException]; a timeout or cancellation of the caller passes through unchanged.
+ */
 internal class GatewayTurnRunner(
     private val webSockets: WebSocket.Factory,
     private val sessions: SessionIdStore,
     private val timeouts: GatewayTimeouts = GatewayTimeouts(),
 ) {
+    /** [onDelta] receives the reply streamed so far, at a bounded rate; [onStatus] status hints. */
     suspend fun run(
         request: Request,
         promptText: String,
         onDelta: (String) -> Unit,
         onStatus: (String) -> Unit,
-    ): String {
+    ): String = coroutineScope {
         // Events keep arriving while a cancelled turn is being stopped; its caller has moved on.
         val job = currentCoroutineContext().job
+        val showDelta: (String) -> Unit = { if (job.isActive) onDelta(it) }
+        val streamedText = StreamedText()
         val turn = GatewayTurn(
-            onDelta = { if (job.isActive) onDelta(it) },
+            streamedText = streamedText,
             onStatus = { if (job.isActive) onStatus(it) },
         )
         val gateway = GatewayConnection(turn)
         gateway.open(webSockets, request)
+        val deltas = launch { streamedText.showWhileStreaming(showDelta) }
         var submission: Deferred<JSONObject>? = null
         var completed = false
         try {
@@ -59,24 +67,22 @@ internal class GatewayTurnRunner(
             // Advertise client capabilities before session calls (FIFO over the WebSocket).
             gateway.request("client.capabilities", JSONObject().put("server_requests", true))
             val sessionId = resumeSavedSession(gateway) ?: createSession(gateway)
-            val reply = try {
-                // The turn timeout starts at submit.
-                withTimeout(timeouts.turnMs) {
-                    turn.submitting(sessionId)
-                    val response = gateway.request("prompt.submit", submitParams(sessionId, promptText))
-                    submission = response
-                    acceptSubmission(turn, gateway.await(response, "prompt.submit", timeouts.rpcMs))
-                    turn.awaitReply()
-                }
-            } catch (e: TimeoutCancellationException) {
-                throw HermesException("Hermes took too long to answer", e)
-            }
+            // The turn timeout starts at submit.
+            val reply = withTimeoutOrNull(timeouts.turnMs) {
+                turn.submitting(sessionId)
+                val response = gateway.request("prompt.submit", submitParams(sessionId, promptText))
+                submission = response
+                acceptSubmission(turn, gateway.await(response, "prompt.submit", timeouts.rpcMs))
+                turn.awaitReply()
+            } ?: throw HermesException("Hermes took too long to answer")
             completed = true
             if (reply.isBlank()) {
                 throw HermesException("Hermes returned an empty reply")
             }
-            return reply
+            reply
         } finally {
+            withContext(NonCancellable) { deltas.cancelAndJoin() }
+            streamedText.showNew(showDelta)
             if (completed) {
                 gateway.close()
             } else {
@@ -113,8 +119,9 @@ internal class GatewayTurnRunner(
     }
 
     /**
-     * Returns the saved session id if the gateway still knows it. Forgets it only when the gateway
-     * answers that it does not; a lost or slow connection fails the turn and keeps the conversation.
+     * Resumes the saved conversation and returns its session id, which the gateway may have changed
+     * (e.g. to the owner of a compressed session). Forgets it only when the gateway answers that it
+     * does not know it; any other error and a lost or slow connection fail the turn and keep it.
      */
     private suspend fun resumeSavedSession(gateway: GatewayConnection): String? {
         val savedSessionId = sessions.sessionId.trim()
@@ -124,12 +131,16 @@ internal class GatewayTurnRunner(
             JSONObject().put("session_id", savedSessionId),
             timeouts.rpcMs,
         )
-        val resumedId = response.optJSONObject("result")?.optNonNullString("session_id")
-        if (!hasRpcError(response) && resumedId == savedSessionId) {
-            return savedSessionId
+        if (hasRpcError(response) && !isSessionNotFound(response)) {
+            throw HermesException(extractRpcError(response, "Failed to resume session"))
         }
-        sessions.clearSession()
-        return null
+        val resumedId = response.optJSONObject("result")?.optNonNullString("session_id").orEmpty()
+        if (resumedId.isEmpty()) {
+            sessions.clearSession()
+            return null
+        }
+        if (resumedId != savedSessionId) sessions.sessionId = resumedId
+        return resumedId
     }
 
     private suspend fun createSession(gateway: GatewayConnection): String {
@@ -190,11 +201,8 @@ private class GatewayConnection(private val turn: GatewayTurn) : WebSocketListen
     }
 
     suspend fun awaitReady(timeoutMs: Long) {
-        try {
-            withTimeout(timeoutMs) { ready.await() }
-        } catch (e: TimeoutCancellationException) {
-            throw HermesException("Gateway did not become ready in time", e)
-        }
+        withTimeoutOrNull(timeoutMs) { ready.await() }
+            ?: throw HermesException("Gateway did not become ready in time")
     }
 
     /** Sends a request; the returned response may be awaited or ignored. */
@@ -210,11 +218,8 @@ private class GatewayConnection(private val turn: GatewayTurn) : WebSocketListen
     }
 
     suspend fun await(response: Deferred<JSONObject>, method: String, timeoutMs: Long): JSONObject =
-        try {
-            withTimeout(timeoutMs) { response.await() }
-        } catch (e: TimeoutCancellationException) {
-            throw HermesException("Timed out waiting for $method", e)
-        }
+        withTimeoutOrNull(timeoutMs) { response.await() }
+            ?: throw HermesException("Timed out waiting for $method")
 
     suspend fun call(method: String, params: JSONObject, timeoutMs: Long): JSONObject =
         await(request(method, params), method, timeoutMs)

@@ -63,7 +63,7 @@ The wire protocol below was verified live against a real Hermes gateway (`Hermes
      parse + execute phone actions, then speak the cleaned text if "Speak replies" is on.
    - Speaking: play the returned audio. When playback finishes → back to `Idle` showing the reply.
    - If the activity was opened by `ACTION_ASSIST` (not the launcher), auto-finish **6 s after** returning to
-     `Idle` after a successful exchange (cancel the timer on any touch/typing/button). When launched from the
+     `Idle` after a successful exchange that completed since that launch (cancel the timer on any touch/typing/button). When launched from the
      launcher, stay open.
 5. Not configured yet → show a short message and an "Open settings" button (SettingsActivity).
 6. Errors (server unreachable, bad login, STT/TTS failure, timeout) are shown inline in the card, never crash.
@@ -147,10 +147,13 @@ Use this (after login) for "Save & test".
    Wait for it (timeout 15 s) before doing anything else.
 4. Send `{"jsonrpc":"2.0","id":N,"method":"client.capabilities","params":{"server_requests":true}}`.
 5. **Session**: if a saved `session_id` exists, send `session.resume` with `{"session_id":"<id>"}` and wait for
-   its response (id match, timeout 15 s). Success if the result contains the same `session_id` (it returns the
-   full snapshot). If the gateway answers with an error (e.g. not found / permission denied) or another id →
-   clear it and create a new one. A timeout or lost connection is not an answer: the turn fails and the saved
-   id is kept (since v0.4.9), so a network blip does not lose the conversation. Creating a session:
+   its response (id match, timeout 15 s). Success if the result contains a `session_id`; when it differs from
+   the saved one (the gateway redirected to the session that continues it), save and use the new id. Only a
+   not-found error (`error.data.reason` or message `not_found`; older gateway: code `4007` / `session not
+   found`, but not its `session no longer live; retry resume`) or a result without an id → clear the saved id
+   and create a new session. Any other error (`storage_unavailable`, `runtime_draining`, `permission_denied`,
+   …), a timeout or a lost connection fails the turn and keeps the saved id (since v0.5.1; network failures
+   since v0.4.9), so a gateway restart does not lose the conversation. Creating a session:
    ```json
    {"jsonrpc":"2.0","id":N,"method":"session.create","params":{
       "source":"tui","request_id":"<uuid4 hex>","client":{"name":"hermes-voice","version":"0.1.0"}}}
@@ -170,7 +173,7 @@ Use this (after login) for "Save & test".
      `params.execution_generation` (`message.complete` repeats the id in its payload). Only events of our own
      `admission_id` count; those naming another one are ignored, those without one are accepted. Turn events
      arriving between `prompt.submit` and its response are held and then filtered; earlier ones are dropped.
-   - `message.delta` → `payload.text` appended to the streaming reply (show it live).
+   - `message.delta` → `payload.text` appended to the streaming reply (show it live, at most every 50 ms: `StreamedText`).
    - `message.complete` → done. It also reports failures: anything but `outcome` absent/`completed`, `status`
      absent/`complete` and no `error` is an error, never a reply (`outcome`: `failed`, `cancelled`, `unknown`…;
      `status`: `error`, `interrupted`). Message: `error`, `error_surface.message`, then `text` (not for a
@@ -221,8 +224,8 @@ Note the gateway is fine with one JSON message per WebSocket text frame.
   - RMS = sqrt(mean(sample²)) over the frame.
   - adaptive level (v0.4.8, same as the car path): `VoiceRecorder` passes an `AdaptiveSpeechLevel`, so the
     threshold follows the noise floor of the last 3 s (`floor * 3` to start speech, `floor * 2` to continue it,
-    both clamped to 50..800) and a 300 ms run below 800 RMS must also vary by at least 1.7x, so steady noise is
-    not speech. The fixed 800 applies without an `AdaptiveSpeechLevel` and while the floor is still unknown.
+    both clamped to 50..max(800, `floor * 1.3`)) and a 300 ms run must also vary by at least 1.7x (1.5x when far
+    above the floor), so steady noise of any level is not speech; short commands are judged when they end. The fixed 800 applies without an `AdaptiveSpeechLevel` and while the floor is still unknown.
     Details in `SPEC-car.md` → *Quiet car microphone*.
 - `WavEncoder.encode(pcm: ShortArray, sampleRate: Int = 16000): ByteArray` → 44-byte RIFF/WAVE header
   (PCM, mono, 16-bit, little-endian) + little-endian samples. Pure Kotlin, unit-testable.
@@ -281,10 +284,10 @@ context; every `startActivity` needs `Intent.FLAG_ACTIVITY_NEW_TASK`; check `res
 | `set_timer` | `seconds` (number, 1..86400), `label` (optional string) | `Intent(AlarmClock.ACTION_SET_TIMER)` + `EXTRA_LENGTH` seconds + `EXTRA_MESSAGE` label + `EXTRA_SKIP_UI=true`. Result: `Timer set · <label or "Timer"> · <m:ss>`. |
 | `set_alarm` | `hour` 0..23, `minute` 0..59, `label` optional | `Intent(AlarmClock.ACTION_SET_ALARM)` + `EXTRA_HOUR`, `EXTRA_MINUTES`, `EXTRA_MESSAGE`, `EXTRA_SKIP_UI=true`. Result: `Alarm set · <label> · HH:mm`. |
 | `set_reminder` | `text` (string), one of `in_seconds`, `in_minutes`, `when_iso` (ISO-8601 local or with offset) | Compute trigger time > now (invalid/past → result "Reminder time is in the past"). Store + schedule via `Reminders` (§9). Result: `Reminder set · <text> · <local time>`. |
-| `cancel_reminders` | none | Cancel all pending in-app reminders. Result: `Cleared <n> reminders`. |
+| `cancel_reminders` | none | Only if the user's own words ask to cancel reminders (a cancel word followed by "reminder(s)" in the same clause, not inside "remind me to …"). Cancel all pending in-app reminders. Result: `Cleared <n> reminders`. |
 | `open_app` | `name` (string) | Find a launchable activity (MAIN/LAUNCHER) whose label equals (case-insensitive) then contains the name; launch it. Result: `Opened <label>` / `Couldn't find an app called <name>`. |
 | `web_search` | `query` (string) | `Intent(Intent.ACTION_WEB_SEARCH)` + `SearchManager.QUERY`; if it doesn't resolve, `Intent.ACTION_VIEW` `https://duckduckgo.com/?q=<encoded>`. Result: `Searching · <query>`. |
-| `call` | `target` (string) | If it looks like a phone number (digits, +, spaces, -, ()) → `Intent.ACTION_DIAL` `tel:`. Else if `READ_CONTACTS` granted, look up a contact whose display name contains/equals `target` (`ContactsContract.CommonDataKinds.Phone`) and dial the first number; if permission missing → `"Allow Contacts access to call <target>"`; not found → `"No contact named <target>"`. Result: `Calling <target>`. |
+| `call` | `target` (string) | If it looks like a phone number (digits, +, spaces, -, ()) → `Intent.ACTION_DIAL` `tel:`. Else if `READ_CONTACTS` granted, look up a contact whose display name equals, else contains `target` (`ContactsContract.CommonDataKinds.Phone`, filtered in the query) and dial the first number; if permission missing → `"Allow Contacts access to call <target>"`; not found → `"No contact named <target>"`. Result: `Calling <target>`. |
 | `flashlight` | `on` (boolean) | `CameraManager.setTorchMode(cameraId, on)` on the first camera with `FLASH_INFO_AVAILABLE`. Result `Flashlight on` / `Flashlight off` / `No flashlight`. |
 
 Numbers in JSON may arrive as `Int`, `Double` or String — coerce safely.
@@ -354,6 +357,7 @@ AuthSession.kt         access tokens: process-wide single-flight refresh, guarde
 HermesHttp.kt          the shared OkHttp clients
 HermesClient.kt        login, wsTicket, transcribe(WAV), speak(text), runTurn(text, sessionId, onDelta)
 GatewayTurnRunner.kt   one turn over the gateway WebSocket: resume/create, submit, stop on cancel/timeout
+StreamedText.kt        the streaming reply, shown at a bounded rate (pure, JVM-tested)
 GatewayTurn.kt         which events belong to our prompt, and how the turn ended (pure, JVM-tested)
 VoiceRecorder.kt       AudioRecord loop using VoiceEndpointer; returns ShortArray or NO_SPEECH
 RecordingControl.kt    per-recording stop token, stop-on-cancel, one-recording-at-a-time microphone gate
@@ -375,7 +379,7 @@ reply transient-may-duck focus; losing focus ends the recording (discarded) or t
 not requested again. A refused request (e.g. during a call) is logged and does not block recording or speech.
 
 `VoiceViewModel` exposes `StateFlow<UiState>` with: phase, userText, replyText, actionResults (list),
-partialReply, error, canRetry, etc. Keep the activity composable dumb.
+partialReply, error, canRetry, etc.; the mic level is a separate flow read only by the level bar. Keep the activity composable dumb.
 
 Unit tests (`app/src/test/java/com/hermesvoice/`, JUnit 4 only, no Android framework):
 - `DeviceActionParserTest` — single block; multiple actions; bare array; no block (text unchanged); malformed

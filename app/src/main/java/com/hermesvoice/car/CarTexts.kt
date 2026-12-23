@@ -30,7 +30,7 @@ object CarTexts {
     fun lines(text: String, maxChars: Int = LINE_MAX, maxLines: Int = ROW_LINES_MAX): List<String> {
         if (maxChars <= 0 || maxLines <= 0) return emptyList()
         var rest = collapse(text)
-        val out = ArrayList<String>(maxLines)
+        val out = ArrayList<String>()
         while (rest.isNotEmpty() && out.size < maxLines - 1 && rest.length > maxChars) {
             val maxEnd = codePointSafeEnd(rest, maxChars)
             if (maxEnd == 0) break // not even one code point fits; fit() handles it below
@@ -44,6 +44,13 @@ object CarTexts {
         if (rest.isNotEmpty()) out.add(fit(rest, maxChars))
         return out
     }
+
+    /**
+     * The last [maxLines] lines of a growing [text], for live captions. Lines are filled from the
+     * start of the text, so a line keeps its words while the captions scroll up line by line.
+     */
+    fun lastLines(text: String, maxChars: Int = LINE_MAX, maxLines: Int = ROW_LINES_MAX): List<String> =
+        lines(text, maxChars, Int.MAX_VALUE).takeLast(maxOf(maxLines, 0))
 
     /**
      * The part of [text] (whitespace-collapsed) already spoken at [positionMs] of [durationMs]

@@ -7,6 +7,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Random
 import kotlin.math.PI
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -23,6 +24,10 @@ class AdaptiveSpeechLevelTest {
     )
     private val minus24 = listOf(
         0, 0, 0, 7, 180, 121, 57, 164, 173, 112, 46, 60, 40, 122, 122, 61, 109, 51, 5, 37, 3, 0, 0,
+    )
+
+    private val minus30 = listOf(
+        0, 0, 0, 4, 91, 61, 29, 82, 87, 56, 23, 30, 20, 61, 61, 31, 55, 26, 3, 19, 2, 0,
     )
 
     /** A 100 ms, 200 Hz tone with the given RMS. */
@@ -72,6 +77,91 @@ class AdaptiveSpeechLevelTest {
 
     @Test
     fun minus24DbClipIsSpeech() = assertRecorded(minus24)
+
+    @Test
+    fun minus30DbClipIsSpeech() = assertRecorded(minus30)
+
+    @Test
+    fun shortQuietCommandsAreSpeech() {
+        for (command in listOf(listOf(120, 260, 240), listOf(90, 60, 180), listOf(120, 260, 240, 200))) {
+            for (lead in listOf(List(10) { 10 }, List(10) { 0 })) {
+                val car = Car()
+                assertEquals(Decision.CONTINUE, car.feedAll(lead + command + 10))
+                assertTrue("$command", car.endpointer.speechDetected)
+                assertEquals(Decision.CONTINUE, car.feedAll(List(10) { 10 }))
+                assertEquals("1.2 s after the command", Decision.DONE, car.feed(frame(10)))
+
+                val phone = phoneEndpointer()
+                assertEquals(Decision.CONTINUE, phone.feedAll(lead + command + List(11) { 10 }))
+                assertEquals(Decision.DONE, phone.onFrame(frame(10)))
+            }
+        }
+    }
+
+    @Test
+    fun shortLoudCommandIsSpeechEvenWhenFlat() {
+        val ep = phoneEndpointer()
+        assertEquals(Decision.CONTINUE, ep.feedAll(List(10) { 10 } + listOf(2000, 2600, 2200) + List(11) { 10 }))
+        assertEquals(Decision.DONE, ep.onFrame(frame(10)))
+    }
+
+    @Test
+    fun aShortBlipIsNotSpeech() {
+        val ep = phoneEndpointer()
+        assertEquals(Decision.CONTINUE, ep.feedAll(List(10) { 10 } + listOf(120, 260) + List(47) { 10 }))
+        assertEquals(Decision.NO_SPEECH_TIMEOUT, ep.onFrame(frame(10)))
+    }
+
+    /** 100 ms of white noise with about the given RMS, which varies a little like real noise. */
+    private fun noiseFrame(rms: Int, random: Random): ShortArray =
+        ShortArray(1600) { (random.nextGaussian() * rms).roundToInt().toShort() }
+
+    @Test
+    fun veryLoudSteadyNoiseIsNotSpeech() {
+        for (noise in listOf(300, 600, 750, 900, 1500, 4000)) {
+            // From the first frame on, or after a silent microphone start with a partly filled frame.
+            for (lead in listOf(emptyList(), List(10) { 0 } + noise / 2)) {
+                val random = Random(noise.toLong())
+                val car = Car()
+                val phone = phoneEndpointer()
+                car.feedAll(lead)
+                phone.feedAll(lead)
+                var carDecision = Decision.CONTINUE
+                var phoneDecision = Decision.CONTINUE
+                repeat(60) {
+                    val frame = noiseFrame(noise, random)
+                    if (carDecision == Decision.CONTINUE) carDecision = car.feed(frame)
+                    if (phoneDecision == Decision.CONTINUE) phoneDecision = phone.onFrame(frame)
+                }
+                assertEquals("$noise", Decision.NO_SPEECH_TIMEOUT, carDecision)
+                assertEquals("$noise", Decision.NO_SPEECH_TIMEOUT, phoneDecision)
+            }
+        }
+    }
+
+    @Test
+    fun speechOverVeryLoudNoiseIsHeardAndEnds() {
+        for (noise in listOf(600, 900)) {
+            val car = Car()
+            // The loud clip on top of the noise.
+            val speech = full.subList(4, 18).map { sqrt((it * it + noise * noise).toDouble()).roundToInt() }
+            assertEquals(Decision.CONTINUE, car.feedAll(List(10) { noise } + speech))
+            assertTrue("$noise", car.endpointer.speechDetected)
+            assertEquals(Decision.DONE, car.feedAll(List(12) { noise }))
+        }
+    }
+
+    @Test
+    fun longLoudSentenceIsNotCutShort() {
+        for (gain in listOf(1, 3)) {
+            val car = Car()
+            val speech = full.subList(4, 18).map { it * gain }
+            val sentence = List(8) { speech }.flatten()
+            assertEquals(Decision.CONTINUE, car.feedAll(full.take(4) + sentence))
+            assertTrue(car.endpointer.speechDetected)
+            assertEquals(Decision.DONE, car.feedAll(List(12) { 0 }))
+        }
+    }
 
     @Test
     fun fixedThresholdStillMissesTheQuietClip() {
@@ -166,6 +256,10 @@ class AdaptiveSpeechLevelTest {
         repeat(30) { level.observe(400.0) }
         assertEquals(400.0, level.floorRms!!, 0.0)
         assertEquals(800.0, level.thresholdRms, 0.0)
+        // Noise above the fixed level lifts both thresholds over itself.
+        repeat(30) { level.observe(1500.0) }
+        assertEquals(1950.0, level.thresholdRms, 0.001)
+        assertEquals(1950.0, level.releaseThresholdRms, 0.001)
     }
 
     // Phone path: VoiceRecorder feeds every frame, leading silence included, to the endpointer.

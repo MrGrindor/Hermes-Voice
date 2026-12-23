@@ -63,20 +63,17 @@ class HermesCarScreen(
         // Row 3: Hermes (+ the phone-action result as its second line). Keeping the exchange to
         // three rows matters: on an 800x480 car screen a fourth row falls below the fold and
         // Gearslip's pane does not scroll. No leading row images for the same reason.
-        // While speaking, the row shows live captions: the part of the reply already spoken.
-        val hermesText = if (state.phase == CarPhase.SPEAKING && state.spokenText.isNotBlank()) {
-            state.spokenText
-        } else {
-            state.replyText
-        }
+        // While speaking, the row shows live captions: the latest lines of what was spoken so far.
+        val captions = state.phase == CarPhase.SPEAKING && state.spokenText.isNotBlank()
+        val hermesText = if (captions) state.spokenText else state.replyText
         if (hermesText.isNotBlank() || state.actionText.isNotBlank()) {
             val hermesRow = Row.Builder().setTitle(carContext.getString(R.string.car_row_hermes))
             val done = if (state.actionText.isNotBlank()) "✓ ${state.actionText}" else ""
             if (hermesText.isNotBlank() && done.isNotEmpty()) {
-                addFittedTexts(hermesRow, hermesText, maxLines = 1)
+                addFittedTexts(hermesRow, hermesText, maxLines = 1, tail = captions)
                 addFittedTexts(hermesRow, done, maxLines = 1)
             } else if (hermesText.isNotBlank()) {
-                addFittedTexts(hermesRow, hermesText)
+                addFittedTexts(hermesRow, hermesText, tail = captions)
             } else {
                 addFittedTexts(hermesRow, done, maxLines = 1)
             }
@@ -149,8 +146,19 @@ class HermesCarScreen(
             .setTint(CarColor.DEFAULT)
             .build()
 
-    private fun addFittedTexts(row: Row.Builder, text: String, maxLines: Int = CarTexts.ROW_LINES_MAX) {
-        CarTexts.lines(text, CarTexts.LINE_MAX, maxLines).forEach { row.addText(it) }
+    /** Adds the first lines of [text], or with [tail] its last ones. */
+    private fun addFittedTexts(
+        row: Row.Builder,
+        text: String,
+        maxLines: Int = CarTexts.ROW_LINES_MAX,
+        tail: Boolean = false,
+    ) {
+        val lines = if (tail) {
+            CarTexts.lastLines(text, CarTexts.LINE_MAX, maxLines)
+        } else {
+            CarTexts.lines(text, CarTexts.LINE_MAX, maxLines)
+        }
+        lines.forEach { row.addText(it) }
     }
 
     private fun statusLabel(state: CarUiState): String {

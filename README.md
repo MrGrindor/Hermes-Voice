@@ -101,7 +101,7 @@ Trigger the assistant (long-press home / assistant gesture) and tap the mic butt
 **Listen automatically** in Settings for hands-free listening). Speak, then pause — the
 reply appears and is read aloud (if "Speak replies" is on), and requested phone actions run and show as chips.
 Tap the mic to stop recording early, type instead, or tap the refresh icon for a new conversation. The card
-closes automatically 6 s after a spoken exchange.
+closes automatically 6 s after an exchange that finished since you opened it with the assistant gesture.
 
 Examples: *"Set a timer for 10 minutes"*, *"Set an alarm for 6:45 am"*, *"Remind me in an hour to call the
 dentist"*, *"Open Spotify"*, *"Search for a recipe for lentil soup"*, *"Turn off the flashlight"*.
@@ -154,7 +154,7 @@ to Hermes from the car screen.
 - **Look & live captions (v0.4.3)**: on car API 7+ the screen has a header with the app icon, and
   Talk/Stop/New chat have their own icons (Stop turns red while listening). While Hermes speaks the reply,
   the Hermes row shows the words as they are spoken (word-by-word captions synced to the TTS audio,
-  refreshed only when the text changes). The three-row layout (status, You, Hermes) stays within an
+  refreshed only when the text changes, scrolling up line by line in long replies). The three-row layout (status, You, Hermes) stays within an
   800×480 pane without scrolling.
 - **Phone actions**: device actions requested by Hermes (timers, reminders, alarms, etc.) execute on the phone
   and are summarized on the car screen as a second line on the Hermes row (`✓ Timer set · Pasta · 2:00`).
@@ -191,8 +191,8 @@ to Hermes from the car screen.
   deleted when playback finishes or errors.
 - **Prompt-injection & device-action limits**: model-emitted `hermes-device` actions are validated and bounded
   (at most 5 actions per reply, duplicates dropped, numeric ranges clamped, reminders capped at 50 entries and
-  200 characters, unknown types ignored). `cancel_reminders` is guarded by a keyword check against the user's
-  actual utterance, `call` only opens the dialer (never places a call), and `web_search` always opens a fixed
+  200 characters, unknown types ignored). `cancel_reminders` only runs when the user's actual utterance asks to
+  cancel reminders ("remind me to cancel my gym membership" does not), `call` only opens the dialer (never places a call), and `web_search` always opens a fixed
   URL-encoded DuckDuckGo URL. Other device actions (timers, alarms, reminders, opening apps, flashlight) still
   auto-run on the assistant's reply — keep this residual prompt-injection risk in mind when using Hermes with
   untrusted external content.

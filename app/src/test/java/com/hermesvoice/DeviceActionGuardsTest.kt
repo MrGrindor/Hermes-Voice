@@ -1,5 +1,6 @@
 package com.hermesvoice
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -17,6 +18,31 @@ class DeviceActionGuardsTest {
         assertTrue(DeviceActionGuards.isExplicitCancelRequest("reset all reminders"))
         assertTrue(DeviceActionGuards.isExplicitCancelRequest("dismiss my reminders"))
         assertTrue(DeviceActionGuards.isExplicitCancelRequest("forget my reminders"))
+        assertTrue(DeviceActionGuards.isExplicitCancelRequest("cancel all reminders"))
+        assertTrue(DeviceActionGuards.isExplicitCancelRequest("Can you please delete every one of my old reminders?"))
+        assertTrue(DeviceActionGuards.isExplicitCancelRequest("cancel my timers and reminders"))
+        assertTrue(DeviceActionGuards.isExplicitCancelRequest("cancel the reminder"))
+    }
+
+    @Test
+    fun rejectsCancellingSomethingElse() {
+        for (text in listOf(
+            "Remind me to cancel my gym membership",
+            "Set a reminder to cancel my gym membership",
+            "Remind me to clear my reminders list",
+            "Stop the timer and set a reminder",
+            "Cancel the timer. What reminders do I have?",
+            "cancel my gym membership",
+            "delete",
+        )) {
+            assertFalse(text, DeviceActionGuards.isExplicitCancelRequest(text))
+        }
+    }
+
+    @Test
+    fun likePatternTakesTheNameLiterally() {
+        assertEquals("Anna O'Neil", escapeLike("Anna O'Neil"))
+        assertEquals("100\\% a\\_b\\\\c", escapeLike("100% a_b\\c"))
     }
 
     @Test
@@ -33,7 +59,7 @@ class DeviceActionGuardsTest {
     fun toleratesCaseAndWhitespace() {
         assertTrue(DeviceActionGuards.isExplicitCancelRequest("   CANCEL my reminders  "))
         assertTrue(DeviceActionGuards.isExplicitCancelRequest("\tClear\nall reminders"))
-        assertTrue(DeviceActionGuards.isExplicitCancelRequest("Please, DeLeTe!"))
-        assertTrue(DeviceActionGuards.isExplicitCancelRequest("  STOP  "))
+        assertTrue(DeviceActionGuards.isExplicitCancelRequest("Please, DeLeTe my\n reminders!"))
+        assertTrue(DeviceActionGuards.isExplicitCancelRequest("  STOP  reminders "))
     }
 }

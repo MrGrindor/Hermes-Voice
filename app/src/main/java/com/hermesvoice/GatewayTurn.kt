@@ -54,7 +54,7 @@ internal class GatewayRequest(val method: String, val params: JSONObject)
  * overtake: events are dropped before [submitting], held until [admitted], then matched by id.
  */
 internal class GatewayTurn(
-    private val onDelta: (String) -> Unit,
+    private val streamedText: StreamedText,
     private val onStatus: (String) -> Unit,
 ) {
     private enum class Stage { NotSubmitted, AwaitingAdmission, Admitted }
@@ -65,7 +65,6 @@ internal class GatewayTurn(
     private var admissionId = ""
     private var generation: Long? = null
     private val heldEvents = ArrayList<JSONObject>()
-    private val streamedText = StringBuilder()
     private val reply = CompletableDeferred<String>()
 
     val isFinished: Boolean get() = reply.isCompleted
@@ -123,7 +122,7 @@ internal class GatewayTurn(
         val payload = params.optJSONObject("payload") ?: JSONObject()
         if (!isOurs(params, payload)) return
         when (val type = params.optNonNullString("type")) {
-            "message.delta" -> appendStreamedText(payload.optRawString("text"))
+            "message.delta" -> streamedText.append(payload.optRawString("text"))
             "message.complete" -> when (val result = parseCompletion(payload, streamedText.toString())) {
                 is TurnResult.Reply -> reply.complete(result.text)
                 is TurnResult.Failed -> fail(HermesException(result.message))
@@ -151,12 +150,6 @@ internal class GatewayTurn(
         }
         params.optGeneration()?.let { generation = it }
         return true
-    }
-
-    private fun appendStreamedText(chunk: String) {
-        if (chunk.isEmpty()) return
-        streamedText.append(chunk)
-        onDelta(streamedText.toString())
     }
 
     private fun JSONObject.optGeneration(): Long? =

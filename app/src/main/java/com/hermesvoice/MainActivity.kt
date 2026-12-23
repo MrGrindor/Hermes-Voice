@@ -36,10 +36,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
@@ -68,6 +66,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -75,6 +74,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 
 private val HermesDarkColors = darkColorScheme(
     primary = Color(0xFF7C9EFF),
@@ -198,15 +198,17 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Auto-finish 6s after returning to Idle after a successful ACTION_ASSIST exchange.
+        // Auto-finish 6s after returning to Idle after a successful exchange since the ACTION_ASSIST
+        // launch (an exchange from before it must not close the window the user just opened).
         LaunchedEffect(
             state.completedExchangeSeq,
+            state.assistLaunchSeq,
             state.phase,
             launchedFromAssist,
             autoDismissCancelled,
         ) {
             if (launchedFromAssist &&
-                state.completedExchangeSeq > 0 &&
+                state.hasExchangeSinceAssistLaunch &&
                 state.phase == VoicePhase.Idle &&
                 !autoDismissCancelled
             ) {
@@ -217,6 +219,7 @@ class MainActivity : ComponentActivity() {
 
         AssistantOverlay(
             state = state,
+            micLevel = viewModel.micLevel,
             prefill = prefillPrompt,
             onPrefillConsumed = userAction { prefillPromptState.value = null },
             onUserInteraction = { autoDismissCancelled = true },
@@ -253,6 +256,7 @@ class MainActivity : ComponentActivity() {
         val prompt = intent.prefillPrompt()
         val isAssist = intent.isAssistAction()
         launchedFromAssistState.value = isAssist && prompt == null
+        if (launchedFromAssistState.value) viewModel.onAssistLaunch()
         if (prompt != null) {
             prefillPromptState.value = prompt
         } else if (isAssist) {
@@ -276,6 +280,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun AssistantOverlay(
     state: UiState,
+    micLevel: StateFlow<Float>,
     prefill: String?,
     onPrefillConsumed: () -> Unit,
     onUserInteraction: () -> Unit,
@@ -355,7 +360,7 @@ private fun AssistantOverlay(
                     return@Column
                 }
 
-                PhaseProgress(state)
+                PhaseProgress(state.phase, micLevel)
                 Conversation(state)
                 ActionChips(state.actionResults)
                 if (state.needsMicPermission) {
@@ -454,11 +459,13 @@ private fun NotConfiguredContent(onOpenSettings: () -> Unit) {
 
 /** Mic level bar while listening; indeterminate bar while transcribing or thinking. */
 @Composable
-private fun PhaseProgress(state: UiState) {
-    when (state.phase) {
+private fun PhaseProgress(phase: VoicePhase, micLevel: StateFlow<Float>) {
+    when (phase) {
         VoicePhase.Listening -> {
+            // Read only inside the progress lambda: a new level redraws the bar, nothing else.
+            val level by micLevel.collectAsStateWithLifecycle()
             LinearProgressIndicator(
-                progress = { state.micLevel.coerceIn(0.05f, 1f) },
+                progress = { level.coerceIn(0.05f, 1f) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(6.dp)
@@ -605,7 +612,7 @@ private fun InputRow(
             ),
         ) {
             Icon(
-                imageVector = if (isListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                painter = painterResource(if (isListening) R.drawable.ic_car_stop else R.drawable.ic_car_mic),
                 contentDescription = if (isListening) "Stop listening" else "Start listening",
             )
         }

@@ -2,6 +2,7 @@ package com.hermesvoice
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
@@ -55,7 +56,9 @@ class GatewayTurnRunnerTest {
             true
         }
         assertEquals("new  text", runBlocking { run(gateway) })
-        assertEquals(listOf("new ", "new  text"), deltas)
+        // How many steps are shown depends on timing; the last one is always the whole text.
+        assertEquals("new  text", deltas.last())
+        assertTrue(deltas.toString(), deltas.all { "new  text".startsWith(it) })
         assertTrue(gateway.closed)
         assertFalse(gateway.cancelled)
         assertFalse("session.interrupt" in gateway.methods)
@@ -214,9 +217,87 @@ class GatewayTurnRunnerTest {
     }
 
     @Test
-    fun rejectedOrMismatchedResumeStartsANewSession() {
+    fun serverErrorDuringResumeFailsTheTurnAndKeepsTheSession() {
+        // As sent by <hermes-install>: gateway/session_controls.py, tui_gateway/methods_session.py.
+        val refusals = listOf<Triple<Int, String, String?>>(
+            Triple(5001, "storage_unavailable", "storage_unavailable"),
+            Triple(4001, "runtime_draining", "runtime_draining"),
+            Triple(4001, "runtime_retired", "runtime_retired"),
+            Triple(4001, "permission_denied", "permission_denied"),
+            Triple(5000, "state.db unavailable", null),
+            Triple(4130, "session too large to resume", null),
+            Triple(4007, "session no longer live; retry resume", null),
+        )
+        for ((code, message, reason) in refusals) {
+            val gateway = FakeGateway { method, req ->
+                (method == "session.resume").also { if (it) error(req, message, code, reason) }
+            }
+            assertEquals(message, failure(gateway))
+            assertEquals(message, "s1", sessions.sessionId)
+            assertFalse("session.create" in gateway.methods)
+            assertFalse("prompt.submit" in gateway.methods)
+        }
+    }
+
+    @Test
+    fun redirectedResumeAdoptsTheNewSessionId() {
+        sessions.sessionId = "old"
+        val gateway = FakeGateway { method, req ->
+            when (method) {
+                "session.resume" -> result(req, """{"session_id":"tip"}""")
+                "prompt.submit" -> {
+                    result(req, queued)
+                    event("message.complete", """{"text":"ok"}""", "mine", 1, session = "tip")
+                }
+                else -> return@FakeGateway false
+            }
+            true
+        }
+        assertEquals("ok", runBlocking { run(gateway) })
+        assertEquals("tip", sessions.sessionId)
+        assertEquals("tip", gateway.paramsOf("prompt.submit").getString("session_id"))
+        assertFalse("session.create" in gateway.methods)
+    }
+
+    @Test
+    fun ownTimeoutsAreErrorsButTheCallersTimeoutStaysACancellation() {
+        val stages = mapOf(
+            "ready" to { FakeGateway(ready = false) { _, _ -> false } },
+            "session.resume" to { FakeGateway { method, _ -> method == "session.resume" } },
+            "prompt.submit" to { FakeGateway { method, _ -> method == "prompt.submit" } },
+            "reply" to {
+                FakeGateway { method, req -> (method == "prompt.submit").also { if (it) result(req, queued) } }
+            },
+        )
+        for ((stage, gateway) in stages) {
+            val dropped = gateway()
+            try {
+                runBlocking {
+                    withTimeout(100L) {
+                        GatewayTurnRunner(dropped, sessions, GatewayTimeouts(stopMs = 50L)).run(request, "hi", {}, {})
+                    }
+                }
+                fail("expected a timeout at $stage")
+            } catch (e: TimeoutCancellationException) {
+                assertTrue(stage, dropped.cancelled)
+            }
+        }
+        assertEquals(
+            "Gateway did not become ready in time",
+            failure(stages.getValue("ready")(), GatewayTimeouts(readyMs = 50L)),
+        )
+        assertEquals(
+            "Timed out waiting for prompt.submit",
+            failure(stages.getValue("prompt.submit")(), GatewayTimeouts(rpcMs = 50L, stopMs = 50L)),
+        )
+    }
+
+    @Test
+    fun unknownSessionOrMissingIdStartsANewSession() {
         val answers = listOf<FakeGateway.(org.json.JSONObject) -> Unit>(
+            { error(it, "not_found", 4001, "not_found") },
             { error(it, "not_found") },
+            { error(it, "session not found", 4007) },
             { result(it, """{"session_id":null}""") },
         )
         for (answer in answers) {

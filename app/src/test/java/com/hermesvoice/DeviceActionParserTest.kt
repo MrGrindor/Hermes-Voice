@@ -236,4 +236,12 @@ class DeviceActionParserTest {
         assertEquals("Safe reply text.", parsed.text)
         assertTrue(parsed.actions.isEmpty())
     }
+
+    @Test
+    fun nonFiniteNumbersAreNotIntegers() {
+        for (value in listOf("NaN", "Infinity", "-Infinity", Double.NaN, Double.POSITIVE_INFINITY)) {
+            assertEquals("$value", null, DeviceAction("set_alarm", mapOf("hour" to value)).intArg("hour"))
+        }
+        assertEquals(7, DeviceAction("set_alarm", mapOf("hour" to "7")).intArg("hour"))
+    }
 }

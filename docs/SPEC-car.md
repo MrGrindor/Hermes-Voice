@@ -387,11 +387,17 @@ earlier mic-order hypothesis was wrong for this car.
 - **Floor**: over the last 3 s of 100 ms frames, the lowest value of max(two neighbouring frames), so a
   single dropout frame is ignored. The leading near-silent frames that are dropped from the recording
   feed the floor too, but still do not count as endpointer time.
-- **Threshold**: `clamp(floor * 3, 50, 800)` to start speech. Once speech is detected,
-  `clamp(floor * 2, 50, 800)` decides what continues it, so a long quiet sentence is not cut short.
-- **Variation**: a 300 ms run counts as speech if it is all at or above 800 RMS (as before) or its level
-  varies by at least 1.7x, as syllables do. This keeps steady noise that sets in after a digitally silent
-  microphone start from counting as speech while the floor is still catching up.
+- **Threshold**: `clamp(floor * 3, 50, max)` to start speech. Once speech is detected,
+  `clamp(floor * 2, 50, max)` decides what continues it, so a long quiet sentence is not cut short.
+  `max` is 800, or `floor * 1.3` when that is higher (since v0.5.1), so steady noise at or above 800 RMS
+  stays below the threshold.
+- **Variation**: a 300 ms run counts as speech if its level varies by at least 1.7x, as syllables do, or
+  1.5x when it is at least 6x the floor (since v0.5.1). This keeps steady noise that sets in after a
+  digitally silent microphone start from counting as speech while the floor is still catching up; until
+  v0.5.0 any run at or above 800 RMS was exempt. The run's first frame may be partly filled and is ignored.
+- **Short commands** (since v0.5.1): noise that sets in stays, so a run that ends after 300-600 ms is
+  judged again when it ends, first frame included: speech if it varies as above or was all at or above
+  800 RMS. That catches a quiet "Yes" with frame levels like 120, 260, 240.
 
 All timings are unchanged. The `car mic: …` log line ends with `floor=<rms>, threshold=<rms>` (the start
 threshold at the end of the recording), left out when fewer than two frames arrived.
@@ -404,7 +410,8 @@ threshold at the end of the recording), left out when fewer than two frames arri
 - `CarUiState.spokenText` (set only while SPEAKING): `CarVoiceController` runs a 250 ms main-looper
   caption ticker during TTS playback (started when the MediaPlayer starts, stopped on completion,
   error, release, cancellation, barge-in and screen stop/close; state updates only when the caption
-  text changes). The Hermes row shows `spokenText` while SPEAKING (falls back to `replyText`).
+  text changes). The Hermes row shows the **last** lines of `spokenText` while SPEAKING
+  (`CarTexts.lastLines`, since v0.5.1; before, captions stopped after two lines), else `replyText`.
 - `HermesCarScreen`: API >= 7 uses `Header` (title + `Action.APP_ICON` start action); older hosts use
   the deprecated `setTitle`. "New chat" stays in the deprecated `ActionStrip` even with a Header:
   the library mirrors header end actions into the strip, and AARE 1.6.0 draws header end actions plus
@@ -412,6 +419,8 @@ threshold at the end of the recording), left out when fewer than two frames arri
   Pane action: mic icon + "Talk", stop-square icon + "Stop" with `CarColor.RED` background while
   listening (pane body actions allow a background colour). No leading row images (height on 800x480).
 - Verified in AARE 1.6.0 preview on a test phone: header + app icon + one New chat + red Stop.
+  Not verified: Google's Android Auto host may limit a task to about five template steps, which changing
+  row titles/counts would use up in one or two turns.
   Caption timing on a real host (250 ms refresh) and 800x480 height across hosts still need a car test.
 
 ## Car audio routing (car TTS fix)

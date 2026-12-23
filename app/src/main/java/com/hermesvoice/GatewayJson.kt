@@ -31,3 +31,17 @@ internal fun extractRpcError(frame: JSONObject, fallback: String): String {
         else -> fallback
     }
 }
+
+/**
+ * Whether a `session.resume` error means the session is gone for good. The canonical gateway sends
+ * every refusal as code 4001 and names it in `data.reason`; the older one uses 4007, but also for a
+ * live session that was replaced meanwhile ("session no longer live; retry resume").
+ */
+internal fun isSessionNotFound(frame: JSONObject): Boolean {
+    val error = frame.optJSONObject("error") ?: return false
+    val reason = error.optJSONObject("data")?.optNonNullString("reason").orEmpty()
+    if (reason.isNotEmpty()) return reason == "not_found"
+    val message = error.optNonNullString("message").lowercase()
+    return message == "not_found" || message == "session not found" ||
+        (error.optInt("code", 0) == 4007 && "retry resume" !in message)
+}

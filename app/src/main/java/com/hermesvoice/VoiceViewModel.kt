@@ -33,12 +33,19 @@ data class UiState(
     val partialReply: String = "",
     val replyText: String = "",
     val actionResults: List<String> = emptyList(),
-    val micLevel: Float = 0f,
     val error: String? = null,
     val canRetry: Boolean = false,
     val needsMicPermission: Boolean = false,
+    /** Counts successful exchanges; never goes back while the view model lives. */
     val completedExchangeSeq: Int = 0,
-)
+    /** [completedExchangeSeq] at the latest assistant launch or new conversation. */
+    val assistLaunchSeq: Int = 0,
+) {
+    /** Only such an exchange may close the assistant window by itself, not one from before it opened. */
+    val hasExchangeSinceAssistLaunch: Boolean get() = completedExchangeSeq > assistLaunchSeq
+
+    fun atAssistLaunch(): UiState = copy(assistLaunchSeq = completedExchangeSeq)
+}
 
 class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     val settingsStore = SettingsStore(application)
@@ -53,6 +60,10 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         )
     )
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
+
+    /** Apart from [uiState]: it changes ten times a second and only the level bar needs it. */
+    private val _micLevel = MutableStateFlow(0f)
+    val micLevel: StateFlow<Float> = _micLevel.asStateFlow()
 
     private var activeJob: Job? = null
 
@@ -85,16 +96,23 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun onAssistLaunch() {
+        _uiState.update { it.atAssistLaunch() }
+    }
+
     fun newConversation() {
         cancelActiveWork()
         settingsStore.clearSession()
         lastPromptForRetry = null
         val configured = settingsStore.isConfigured
-        _uiState.value = UiState(
-            phase = VoicePhase.Idle,
-            isConfigured = configured,
-            statusText = if (configured) "New conversation" else STATUS_NOT_CONNECTED,
-        )
+        _uiState.update {
+            UiState(
+                phase = VoicePhase.Idle,
+                isConfigured = configured,
+                statusText = if (configured) "New conversation" else STATUS_NOT_CONNECTED,
+                completedExchangeSeq = it.completedExchangeSeq,
+            ).atAssistLaunch() // the cleared exchange must not close the window either
+        }
     }
 
     fun onMicPermissionDenied() {
@@ -103,7 +121,6 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 phase = VoicePhase.Idle,
                 statusText = "Microphone permission needed",
                 needsMicPermission = true,
-                micLevel = 0f,
             )
         }
     }
@@ -139,6 +156,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         val stop = StopToken()
         stopToken = stop
         activeJob = viewModelScope.launch {
+            _micLevel.value = 0f
             _uiState.update {
                 it.copy(
                     phase = VoicePhase.Listening,
@@ -146,15 +164,12 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     error = null,
                     canRetry = false,
                     needsMicPermission = false,
-                    micLevel = 0f,
                 )
             }
 
             // Waits (briefly) for a cancelled recording to let go of the microphone.
             val result = voiceRecorder.record(stop, onLevel = { level ->
-                _uiState.update { cur ->
-                    if (cur.phase == VoicePhase.Listening) cur.copy(micLevel = level) else cur
-                }
+                if (_uiState.value.phase == VoicePhase.Listening) _micLevel.value = level
             })
             when (result) {
                 is RecordingResult.NoSpeech -> showIdle("Didn't hear anything")
@@ -192,7 +207,6 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 phase = VoicePhase.Transcribing,
                 statusText = "Transcribing…",
-                micLevel = 0f,
             )
         }
         val transcript = try {
@@ -299,7 +313,6 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 phase = VoicePhase.Idle,
                 statusText = statusText,
-                micLevel = 0f,
             )
         }
     }
@@ -311,7 +324,6 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 statusText = "Error",
                 error = message,
                 canRetry = canRetry,
-                micLevel = 0f,
             )
         }
     }
@@ -410,7 +422,6 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 cur.copy(
                     phase = VoicePhase.Idle,
                     statusText = idleStatus(cur.isConfigured),
-                    micLevel = 0f,
                 )
             } else {
                 cur

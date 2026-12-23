@@ -13,7 +13,8 @@ data class DeviceAction(
         }
     }
 
-    fun intArg(key: String): Int? = doubleArg(key)?.toInt()
+    /** Null for NaN and infinities too: `NaN.toInt()` would be a valid-looking 0. */
+    fun intArg(key: String): Int? = doubleArg(key)?.takeIf { it.isFinite() }?.toInt()
 
     fun doubleArg(key: String): Double? {
         val v = args[key] ?: return null

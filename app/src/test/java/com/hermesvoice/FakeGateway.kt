@@ -13,6 +13,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * also emit events. Handles session.resume/create and client.capabilities by default.
  */
 internal class FakeGateway(
+    private val ready: Boolean = true,
     private val onRequest: FakeGateway.(method: String, request: JSONObject) -> Boolean,
 ) : WebSocket.Factory, WebSocket {
     val requests = CopyOnWriteArrayList<JSONObject>()
@@ -29,7 +30,7 @@ internal class FakeGateway(
     override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
         this.request = request
         this.listener = listener
-        receive("""{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}""")
+        if (ready) receive("""{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}""")
         return this
     }
 
@@ -45,8 +46,11 @@ internal class FakeGateway(
     fun result(request: JSONObject, result: String) =
         receive("""{"jsonrpc":"2.0","id":${request.getLong("id")},"result":$result}""")
 
-    fun error(request: JSONObject, message: String) =
-        receive("""{"jsonrpc":"2.0","id":${request.getLong("id")},"error":{"code":4001,"message":"$message"}}""")
+    fun error(request: JSONObject, message: String, code: Int = 4001, reason: String? = null) {
+        val error = JSONObject().put("code", code).put("message", message)
+        if (reason != null) error.put("data", JSONObject().put("reason", reason))
+        receive(JSONObject().put("jsonrpc", "2.0").put("id", request.getLong("id")).put("error", error).toString())
+    }
 
     fun drop() = listener.onFailure(this, IOException("connection reset"), null)
 

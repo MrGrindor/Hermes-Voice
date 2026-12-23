@@ -168,6 +168,38 @@ class CarTextsTest {
         assertEquals(listOf("…"), CarTexts.lines(emojis, 1, 2))
     }
 
+    // ---- lastLines() ----
+
+    @Test
+    fun lastLinesEqualLinesWhileTheTextFits() {
+        assertEquals(emptyList<String>(), CarTexts.lastLines("  "))
+        assertEquals(listOf("one two", "three"), CarTexts.lastLines(" one two \n three", 9, 2))
+        assertEquals(emptyList<String>(), CarTexts.lastLines("text", 9, 0))
+    }
+
+    @Test
+    fun lastLinesShowTheEndOfLongText() {
+        assertEquals(listOf("three", "four five", "six"), CarTexts.lastLines("one two three four five six", 9, 3))
+        assertEquals(listOf("four five", "six"), CarTexts.lastLines("one two three four five six", 9, 2))
+        assertEquals(listOf("six"), CarTexts.lastLines("one two three four five six", 9, 1))
+    }
+
+    @Test
+    fun captionsKeepUpWithALongReply() {
+        val reply = (1..200).joinToString(" ") { "word$it" }
+        var previous = emptyList<String>()
+        for (ms in 1000..60_000 step 250) {
+            val spoken = CarTexts.spokenPrefix(reply, ms, 60_000)
+            val shown = CarTexts.lastLines(spoken)
+            assertTrue(shown.size <= 2 && shown.all { it.length <= 78 && !it.endsWith("…") })
+            assertTrue(spoken.endsWith(shown.joinToString(" ")))
+            // Either the last line grows or the captions scroll by a line; words do not jump about.
+            if (previous.size == 2) assertTrue(shown[0] == previous[0] || shown[0].startsWith(previous[1]))
+            previous = shown
+        }
+        assertTrue(previous.last().endsWith("word200"))
+    }
+
     // ---- spokenPrefix() ----
 
     @Test

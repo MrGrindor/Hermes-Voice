@@ -49,6 +49,9 @@ class VoiceEndpointer(
                 speechDetected = true
             }
         } else {
+            if (!speechDetected && wasShortUtterance()) {
+                speechDetected = true
+            }
             speechMs = 0L
             if (speechDetected) {
                 continuousSilenceMs += frameMs
@@ -70,6 +73,9 @@ class VoiceEndpointer(
 
     private fun isSpeechRun(): Boolean = adaptiveLevel == null ||
         adaptiveLevel.isSpeechRun((speechMs / frameMs).toInt(), (minSpeechMs / frameMs).toInt())
+
+    private fun wasShortUtterance(): Boolean = adaptiveLevel != null &&
+        adaptiveLevel.isShortUtterance((speechMs / frameMs).toInt(), (minSpeechMs / frameMs).toInt())
 
     companion object {
         fun computeRms(frame: ShortArray): Double {

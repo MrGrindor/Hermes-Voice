@@ -23,16 +23,26 @@ import java.util.Locale
  * Pure security guards for device actions (unit-testable without Android framework).
  */
 object DeviceActionGuards {
-    private val CANCEL_KEYWORDS = Regex(
-        "\\b(?:cancel|clear|delete|remove|stop|wipe|reset|dismiss|forget)\\b",
+    /** A cancel word whose object, a few words later in the same clause, is "reminder(s)". */
+    private val CANCEL_REMINDERS = Regex(
+        "\\b(?:cancel|clear|delete|remove|stop|wipe|reset|dismiss|forget)" +
+            "(?:[\\s,]+(?!(?:to|then|set|add|create|make|give|schedule|remind)\\b)[\\w'’-]+){0,6}?" +
+            "[\\s,]+reminders?\\b",
         RegexOption.IGNORE_CASE,
     )
 
+    /** What follows is the content of a new reminder, not a request to cancel. */
+    private val NEW_REMINDER = Regex("\\b(?:remind\\s+me|reminders?\\s+to)\\b", RegexOption.IGNORE_CASE)
+
+    /** Whether [text] asks to cancel reminders, rather than to be reminded to cancel something. */
     fun isExplicitCancelRequest(text: String): Boolean {
-        if (text.isBlank()) return false
-        return CANCEL_KEYWORDS.containsMatchIn(text)
+        val request = CANCEL_REMINDERS.find(text) ?: return false
+        return !NEW_REMINDER.containsMatchIn(text.substring(0, request.range.first))
     }
 }
+
+/** [text] as a literal inside an SQL `LIKE ? ESCAPE '\'` pattern. */
+internal fun escapeLike(text: String): String = text.replace(Regex("[\\\\%_]")) { "\\" + it.value }
 
 /** Result of resolving a set_reminder action's time arguments. */
 internal sealed class ReminderTimeResult {
@@ -276,35 +286,29 @@ class DeviceActions(context: Context) {
         return PHONE_PATTERN.matches(value)
     }
 
+    /** The contact called [name], else the first one whose name contains it. */
     private fun lookupContactNumber(name: String): String? {
-        val projection = arrayOf(
-            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-            ContactsContract.CommonDataKinds.Phone.NUMBER,
-        )
-        var containsNumber: String? = null
+        val literal = escapeLike(name)
+        return firstNumberWithNameLike(literal) ?: firstNumberWithNameLike("%$literal%")
+    }
+
+    private fun firstNumberWithNameLike(pattern: String): String? {
+        val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI.buildUpon()
+            .appendQueryParameter(ContactsContract.LIMIT_PARAM_KEY, CONTACT_ROWS_MAX.toString())
+            .build()
         appContext.contentResolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            projection,
-            null,
-            null,
+            uri,
+            arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ? ESCAPE '\\'",
+            arrayOf(pattern),
             null,
         )?.use { cursor ->
-            val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-            val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-            if (nameIdx < 0 || numIdx < 0) return null
             while (cursor.moveToNext()) {
-                val displayName = cursor.getString(nameIdx)?.trim().orEmpty()
-                val phone = cursor.getString(numIdx)?.trim().orEmpty()
-                if (phone.isEmpty()) continue
-                if (displayName.equals(name, ignoreCase = true)) {
-                    return phone
-                }
-                if (containsNumber == null && displayName.contains(name, ignoreCase = true)) {
-                    containsNumber = phone
-                }
+                val phone = cursor.getString(0)?.trim().orEmpty()
+                if (phone.isNotEmpty()) return phone
             }
         }
-        return containsNumber
+        return null
     }
 
     private fun flashlight(action: DeviceAction): String {
@@ -335,5 +339,8 @@ class DeviceActions(context: Context) {
 
     companion object {
         private val PHONE_PATTERN = Regex("^[+0-9\\s\\-()]+$")
+
+        /** More than one row only because a row's number may be blank. */
+        private const val CONTACT_ROWS_MAX = 10
     }
 }
