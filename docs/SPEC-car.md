@@ -441,7 +441,9 @@ While the reply plays, `CarVoiceController` holds `AUDIOFOCUS_GAIN_TRANSIENT_MAY
 attributes), so the music the host is copying ducks. Focus is requested when the player starts and
 given back on completion, error, prepare failure, cancellation/barge-in and `stopPlayback()`.
 `CarMicRecorder`'s transient-exclusive recording focus is unchanged; it is always given back in its
-`finally`, before transcription. The phone app (`VoiceViewModel`) keeps `USAGE_ASSISTANT`: AARE opens
+`finally`, before transcription or the phone-microphone fallback, which holds its own (since v0.5.0
+`VoiceRecorder` requests the same focus itself), so the two never overlap. Both recorders take the
+session's `StopToken`, created before "Listening…" is shown. The phone app (`VoiceViewModel`) keeps `USAGE_ASSISTANT`: AARE opens
 an assistant that has a car app (Hermes does) as that car app (`CarRuntime` →
 `ACTION_VOICE_COMMAND`), never as the phone assistant session, so the phone path does not play in the car.
 

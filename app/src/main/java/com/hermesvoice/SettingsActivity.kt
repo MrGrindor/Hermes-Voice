@@ -61,7 +61,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class SettingsActivity : ComponentActivity() {
-    /** Bumped on every resume so the screen re-reads state changed elsewhere (sign-in, Car mic). */
+    /** Bumped on every resume so the screen re-reads state changed elsewhere (sign-in). */
     private val resumeSeq = mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -79,6 +79,9 @@ class SettingsActivity : ComponentActivity() {
                     settingsStore = settingsStore,
                     hermesClient = hermesClient,
                     resumeSeq = resumeSeq.intValue,
+                    canOpenBrowser = { url ->
+                        Intent(Intent.ACTION_VIEW, Uri.parse(url)).resolveActivity(packageManager) != null
+                    },
                     onOpenBrowser = { url ->
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                     },
@@ -97,6 +100,8 @@ class SettingsActivity : ComponentActivity() {
 
 private val ConnectedGreen = Color(0xFF7BE09C)
 private val WarningAmber = Color(0xFFFFB74D)
+
+private const val NO_BROWSER_MESSAGE = "No browser app found to open sign-in"
 
 private enum class StatusKind { Success, Neutral, Error }
 
@@ -118,6 +123,7 @@ private fun SettingsScreen(
     settingsStore: SettingsStore,
     hermesClient: HermesClient,
     resumeSeq: Int,
+    canOpenBrowser: (String) -> Boolean,
     onOpenBrowser: (String) -> Unit,
     onClose: () -> Unit,
     onOpenAppPermissions: () -> Unit,
@@ -138,7 +144,8 @@ private fun SettingsScreen(
     val connecting = authState is AuthFlowState.Waiting || authState is AuthFlowState.Exchanging
     val busy = connecting || testing
 
-    var carMicOn by remember { mutableStateOf(CarMicService.active) }
+    // The switch only ever shows what the service reports, never what was asked of it.
+    val carMicOn by CarMicService.activeState.collectAsStateWithLifecycle()
 
     fun showStatus(text: String, kind: StatusKind) {
         status = StatusMessage(text, kind)
@@ -151,11 +158,8 @@ private fun SettingsScreen(
 
     // The microphone foreground service may only be started from here (app in the foreground).
     fun startCarMic() {
-        try {
-            CarMicService.start(appContext)
-            carMicOn = true
-        } catch (e: Exception) {
-            showStatus(e.message ?: "Could not turn on Car mic", StatusKind.Error)
+        if (!CarMicService.start(appContext)) {
+            showStatus("Could not turn on Car mic", StatusKind.Error)
         }
     }
 
@@ -167,7 +171,6 @@ private fun SettingsScreen(
 
     LaunchedEffect(resumeSeq) {
         syncConnectionState()
-        carMicOn = CarMicService.active
     }
 
     LaunchedEffect(authState) {
@@ -207,10 +210,7 @@ private fun SettingsScreen(
             }
         }
 
-        if (settingsStore.baseUrl != normalized) {
-            settingsStore.clearAuth()
-        }
-        settingsStore.baseUrl = normalized
+        settingsStore.changeServer(normalized)
         settingsStore.speakReplies = speakReplies
         settingsStore.autoListen = autoListen
         baseUrlInput = normalized
@@ -222,6 +222,11 @@ private fun SettingsScreen(
         Log.i(LOG_TAG, "Settings: Connect tapped")
         if (!persistSettings(requireValidUrl = true)) return
         status = null
+        // Checked before anything starts: without a browser there is no sign-in to wait for.
+        if (!canOpenBrowser(settingsStore.baseUrl)) {
+            showStatus(NO_BROWSER_MESSAGE, StatusKind.Error)
+            return
+        }
         val authorizeUrl = try {
             NativeAuthFlow.begin(appContext, settingsStore.baseUrl)
         } catch (e: Exception) {
@@ -232,7 +237,11 @@ private fun SettingsScreen(
             onOpenBrowser(authorizeUrl)
         } catch (_: ActivityNotFoundException) {
             NativeAuthFlow.cancel(appContext)
-            showStatus("No browser app found to open sign-in", StatusKind.Error)
+            showStatus(NO_BROWSER_MESSAGE, StatusKind.Error)
+        } catch (e: SecurityException) {
+            Log.w(LOG_TAG, "Settings: browser refused to open: ${e.message}")
+            NativeAuthFlow.cancel(appContext)
+            showStatus("Could not open the browser for sign-in", StatusKind.Error)
         }
     }
 
@@ -272,10 +281,7 @@ private fun SettingsScreen(
 
     fun onCarMicToggled(want: Boolean) {
         when {
-            !want -> {
-                CarMicService.stop(appContext)
-                carMicOn = false
-            }
+            !want -> CarMicService.stop(appContext)
             !appContext.hasPermission(Manifest.permission.RECORD_AUDIO) ->
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             else -> startCarMic()

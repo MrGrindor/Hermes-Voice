@@ -172,23 +172,15 @@ object ServerUrl {
     }
 }
 
-class SettingsStore(context: Context) : SessionIdStore {
-    private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+class SettingsStore internal constructor(private val prefs: SharedPreferences) : SessionIdStore, AuthStore {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+    )
 
-    var baseUrl: String
-        get() = prefs.getString(KEY_BASE_URL, "") ?: ""
-        set(value) {
-            val cleaned = value.trim().trimEnd('/')
-            prefs.edit().putString(KEY_BASE_URL, cleaned).apply()
-        }
-
-    // Auth (cleared together by clearAuth).
-    var accessToken: String by stringPref(KEY_ACCESS_TOKEN)
-    var refreshToken: String by stringPref(KEY_REFRESH_TOKEN)
-    var tokenProvider: String by stringPref(KEY_TOKEN_PROVIDER)
-    var tokenExpiresAt: Long by longPref(KEY_TOKEN_EXPIRES_AT, 0L)
-    var accountLabel: String by stringPref(KEY_ACCOUNT_LABEL)
+    // Server and sign-in. They change together, so every write is one edit under [authLock] and
+    // reads that need more than one of them go through [auth].
+    val baseUrl: String get() = prefs.getString(KEY_BASE_URL, "") ?: ""
+    val accountLabel: String get() = prefs.getString(KEY_ACCOUNT_LABEL, "") ?: ""
 
     // User preferences. "Listen automatically" must default to off.
     var speakReplies: Boolean by booleanPref(KEY_SPEAK_REPLIES, true)
@@ -200,27 +192,71 @@ class SettingsStore(context: Context) : SessionIdStore {
     var askedNotificationPermission: Boolean by booleanPref(KEY_ASKED_NOTIFICATIONS, false)
 
     val hasAuth: Boolean
-        get() = accessToken.isNotBlank() || refreshToken.isNotBlank()
+        get() = auth().run { accessToken.isNotBlank() || refreshToken.isNotBlank() }
 
     val isConfigured: Boolean
-        get() = baseUrl.isNotBlank() && hasAuth
+        get() = auth().run { baseUrl.isNotBlank() && (accessToken.isNotBlank() || refreshToken.isNotBlank()) }
 
     override fun clearSession() {
         sessionId = ""
     }
 
+    override fun auth(): AuthSnapshot = synchronized(authLock) {
+        AuthSnapshot(
+            baseUrl = baseUrl,
+            accessToken = prefs.getString(KEY_ACCESS_TOKEN, "") ?: "",
+            refreshToken = prefs.getString(KEY_REFRESH_TOKEN, "") ?: "",
+            provider = prefs.getString(KEY_TOKEN_PROVIDER, "") ?: "",
+            expiresAt = prefs.getLong(KEY_TOKEN_EXPIRES_AT, 0L),
+        )
+    }
+
+    override fun saveTokens(tokens: AuthSnapshot, onlyIf: (AuthSnapshot) -> Boolean): Boolean = editAuthIf(onlyIf) {
+        putString(KEY_ACCESS_TOKEN, tokens.accessToken)
+        putString(KEY_REFRESH_TOKEN, tokens.refreshToken)
+        putString(KEY_TOKEN_PROVIDER, tokens.provider)
+        putLong(KEY_TOKEN_EXPIRES_AT, tokens.expiresAt)
+    }
+
+    override fun clearAuth(onlyIf: (AuthSnapshot) -> Boolean): Boolean = editAuthIf(onlyIf) { removeAuth() }
+
+    /** Signs out on this device. */
     fun clearAuth() {
-        prefs.edit()
-            .remove(KEY_ACCESS_TOKEN)
-            .remove(KEY_REFRESH_TOKEN)
-            .remove(KEY_TOKEN_PROVIDER)
-            .remove(KEY_TOKEN_EXPIRES_AT)
-            .remove(KEY_ACCOUNT_LABEL)
-            .remove(KEY_LEGACY_USERNAME)
-            .remove(KEY_LEGACY_PASSWORD)
-            .remove(KEY_LEGACY_COOKIES)
-            .apply()
-        clearSession()
+        clearAuth { true }
+    }
+
+    fun saveAccountLabel(label: String, onlyIf: (AuthSnapshot) -> Boolean): Boolean = editAuthIf(onlyIf) {
+        putString(KEY_ACCOUNT_LABEL, label)
+    }
+
+    /** Stores the server URL; a different server also signs out (tokens belong to the old one). */
+    fun changeServer(url: String) {
+        val cleaned = url.trim().trimEnd('/')
+        editAuthIf({ it.baseUrl != cleaned }) {
+            removeAuth()
+            putString(KEY_BASE_URL, cleaned)
+        }
+    }
+
+    private fun editAuthIf(
+        onlyIf: (AuthSnapshot) -> Boolean,
+        change: SharedPreferences.Editor.() -> Unit,
+    ): Boolean = synchronized(authLock) {
+        if (!onlyIf(auth())) return false
+        prefs.edit().apply(change).apply()
+        true
+    }
+
+    private fun SharedPreferences.Editor.removeAuth() {
+        remove(KEY_ACCESS_TOKEN)
+        remove(KEY_REFRESH_TOKEN)
+        remove(KEY_TOKEN_PROVIDER)
+        remove(KEY_TOKEN_EXPIRES_AT)
+        remove(KEY_ACCOUNT_LABEL)
+        remove(KEY_LEGACY_USERNAME)
+        remove(KEY_LEGACY_PASSWORD)
+        remove(KEY_LEGACY_COOKIES)
+        remove(KEY_SESSION_ID)
     }
 
     /** Removes username/password/cookie keys stored by pre-OAuth versions of the app. */
@@ -236,10 +272,6 @@ class SettingsStore(context: Context) : SessionIdStore {
                 .apply()
         }
     }
-
-    fun normalizedBaseUrl(): String = ServerUrl.requireSecureUrl(baseUrl)
-
-    fun webSocketBaseUrl(): String = ServerUrl.toWebSocketBaseUrl(baseUrl)
 
     private fun stringPref(key: String, default: String = "") = object : ReadWriteProperty<Any?, String> {
         override fun getValue(thisRef: Any?, property: KProperty<*>): String =
@@ -258,15 +290,10 @@ class SettingsStore(context: Context) : SessionIdStore {
         }
     }
 
-    private fun longPref(key: String, default: Long) = object : ReadWriteProperty<Any?, Long> {
-        override fun getValue(thisRef: Any?, property: KProperty<*>): Long = prefs.getLong(key, default)
-
-        override fun setValue(thisRef: Any?, property: KProperty<*>, value: Long) {
-            prefs.edit().putLong(key, value).apply()
-        }
-    }
-
     companion object {
+        /** Process-wide, like the preferences file: every [SettingsStore] shares it. */
+        private val authLock = Any()
+
         // Stored preference names/keys: never rename (existing installs would lose their session).
         const val PREFS_NAME = "hermes_voice"
         const val KEY_BASE_URL = "base_url"

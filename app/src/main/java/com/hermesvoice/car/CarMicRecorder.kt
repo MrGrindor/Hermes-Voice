@@ -14,7 +14,9 @@ import androidx.core.content.ContextCompat
 import com.hermesvoice.AdaptiveSpeechLevel
 import com.hermesvoice.PcmFrameAssembler
 import com.hermesvoice.RecordingResult
+import com.hermesvoice.StopToken
 import com.hermesvoice.VoiceEndpointer
+import com.hermesvoice.stopOnCancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -60,12 +62,6 @@ class CarMicRecorder(
     private val carContext: CarContext,
     private val appContext: Context,
 ) {
-    private val stopRequested = AtomicBoolean(false)
-
-    fun requestStopEarly() {
-        stopRequested.set(true)
-    }
-
     /** Per-recording facts for the log line, filled in by [recordFrom]. */
     private class Diag {
         val stats = CarMicStats()
@@ -75,8 +71,15 @@ class CarMicRecorder(
         var speechDetected = false
     }
 
-    suspend fun record(onLevel: (Float) -> Unit = {}): CarMicOutcome = withContext<CarMicOutcome>(Dispatchers.IO) {
-        stopRequested.set(false)
+    /** [stop] ends the recording early, keeping what was captured so far. */
+    suspend fun record(
+        stop: StopToken,
+        onLevel: (Float) -> Unit = {},
+    ): CarMicOutcome = withContext<CarMicOutcome>(Dispatchers.IO) {
+        if (stop.isRequested) {
+            Log.i(LOG_TAG, "car mic: stopped before it was opened")
+            return@withContext CarMicOutcome.Result(RecordingResult.Cancelled)
+        }
 
         val hasPermission = ContextCompat.checkSelfPermission(
             appContext,
@@ -109,7 +112,7 @@ class CarMicRecorder(
         val startMs = SystemClock.elapsedRealtime()
         var outcome: CarMicOutcome? = null
         try {
-            recordFrom(record, startMs, diag, onLevel).also { outcome = it }
+            recordFrom(record, startMs, diag, stop, onLevel).also { outcome = it }
         } finally {
             audioManager?.abandonAudioFocusRequest(focusRequest)
             onLevel(0f)
@@ -132,6 +135,7 @@ class CarMicRecorder(
         record: CarAudioRecord,
         startMs: Long,
         diag: Diag,
+        stop: StopToken,
         onLevel: (Float) -> Unit,
     ): CarMicOutcome = coroutineScope {
         val stats = diag.stats
@@ -212,30 +216,27 @@ class CarMicRecorder(
             return@coroutineScope CarMicOutcome.Unavailable
         }
 
+        // The turn was cancelled while the read is blocked: let the read go.
+        val cancelWatch = stopOnCancel(::stopOnce)
         val watchdog = launch {
             var stopSeen = false
-            try {
-                while (isActive) {
-                    delay(WATCH_TICK_MS)
-                    val v = watch.check(SystemClock.elapsedRealtime())
-                    if (v != CarMicWatch.Verdict.CONTINUE) {
-                        verdict.compareAndSet(null, v)
+            while (isActive) {
+                delay(WATCH_TICK_MS)
+                val v = watch.check(SystemClock.elapsedRealtime())
+                if (v != CarMicWatch.Verdict.CONTINUE) {
+                    verdict.compareAndSet(null, v)
+                    stopOnce()
+                    break
+                }
+                // Stop pressed while the read is blocked (a car sending nothing): unblock it,
+                // after giving a flowing stream one tick to notice the request itself.
+                if (stop.isRequested) {
+                    if (stopSeen) {
                         stopOnce()
                         break
                     }
-                    // Stop pressed while the read is blocked (a car sending nothing): unblock it,
-                    // after giving a flowing stream one tick to notice the request itself.
-                    if (stopRequested.get()) {
-                        if (stopSeen) {
-                            stopOnce()
-                            break
-                        }
-                        stopSeen = true
-                    }
+                    stopSeen = true
                 }
-            } finally {
-                // Cancelled (the turn was cancelled while the read is blocked): let the read go.
-                if (!coroutineContext.isActive) stopOnce()
             }
         }
 
@@ -249,7 +250,7 @@ class CarMicRecorder(
                 }
                 verdict.get()?.let { return@coroutineScope finishOnVerdict(it) }
                 if (read < 0) {
-                    if (stopRequested.get()) return@coroutineScope finishOnStop()
+                    if (stop.isRequested) return@coroutineScope finishOnStop()
                     if (stats.bytes == 0L) {
                         // No bytes at all: the host has no car microphone for us - use the phone's.
                         diag.reason = "end of stream before any byte"
@@ -275,7 +276,7 @@ class CarMicRecorder(
                     val framePeak = stats.onFrame(frame, rms)
                     onLevel((rms / LEVEL_FULL_SCALE_RMS).toFloat().coerceIn(0f, 1f))
 
-                    if (stopRequested.get()) return@coroutineScope finishOnStop()
+                    if (stop.isRequested) return@coroutineScope finishOnStop()
 
                     if (!watch.soundStarted) {
                         // Leading silence (the car's mic starting up): not counted against the
@@ -308,7 +309,7 @@ class CarMicRecorder(
                     }
                 }
 
-                if (stopRequested.get()) return@coroutineScope finishOnStop()
+                if (stop.isRequested) return@coroutineScope finishOnStop()
             }
             diag.reason = "cancelled"
             CarMicOutcome.Result(RecordingResult.Cancelled)
@@ -322,6 +323,7 @@ class CarMicRecorder(
         } finally {
             stopOnce()
             watchdog.cancel()
+            cancelWatch.cancel()
         }
     }
 

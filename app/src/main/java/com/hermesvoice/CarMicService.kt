@@ -1,5 +1,6 @@
 package com.hermesvoice
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,9 +11,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Keeps the app allowed to record from the phone microphone while the car app screen is in use.
@@ -28,12 +33,10 @@ class CarMicService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            active = false
-            stopSelf()
+            leaveForeground(startId)
             return START_NOT_STICKY
         }
-        return try {
+        try {
             ensureChannel()
             val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -41,20 +44,27 @@ class CarMicService : Service() {
                 0
             }
             ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), type)
-            active = true
-            START_NOT_STICKY
-        } catch (_: Exception) {
-            // No microphone permission or not allowed to start from the background: leave the
-            // service off and let the car screen show the "turn on Car mic" hint.
-            active = false
-            stopSelf()
-            START_NOT_STICKY
+            _activeState.value = true
+        } catch (e: Exception) {
+            // SecurityException (no microphone permission) or IllegalStateException (not allowed
+            // to start from the background): leave the service off and let the car screen show the
+            // "turn on Car mic" hint.
+            Log.w(LOG_TAG, "Car mic service could not start: ${e.message}")
+            leaveForeground(startId)
         }
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        active = false
+        _activeState.value = false
         super.onDestroy()
+    }
+
+    /** Turns the mic service off; a start that is already queued after [startId] keeps it alive. */
+    private fun leaveForeground(startId: Int) {
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        _activeState.value = false
+        stopSelf(startId)
     }
 
     private fun ensureChannel() {
@@ -101,17 +111,43 @@ class CarMicService : Service() {
         private const val CHANNEL_ID = "car_mic"
         private const val NOTIFICATION_ID = 4201
 
-        @Volatile
-        var active: Boolean = false
-            private set
+        private val _activeState = MutableStateFlow(false)
 
-        fun start(context: Context) {
-            ContextCompat.startForegroundService(context, Intent(context, CarMicService::class.java))
+        /** True exactly while the microphone foreground service is running. */
+        val activeState: StateFlow<Boolean> = _activeState.asStateFlow()
+        val active: Boolean get() = _activeState.value
+
+        /**
+         * Asks for the service; [activeState] turns true once it runs. Returns false when it
+         * cannot be started (no microphone permission, app not in the foreground).
+         */
+        fun start(context: Context): Boolean {
+            if (!context.hasPermission(Manifest.permission.RECORD_AUDIO)) return false
+            return try {
+                ContextCompat.startForegroundService(context, Intent(context, CarMicService::class.java))
+                true
+            } catch (e: IllegalStateException) {
+                Log.w(LOG_TAG, "Unable to start Car mic service: ${e.message}")
+                false
+            } catch (e: SecurityException) {
+                Log.w(LOG_TAG, "Unable to start Car mic service: ${e.message}")
+                false
+            }
         }
 
+        /**
+         * Stops through a command that queues behind a pending start: stopService() before that
+         * start reached startForeground() would crash the app.
+         */
         fun stop(context: Context) {
-            context.stopService(Intent(context, CarMicService::class.java))
-            active = false
+            val intent = Intent(context, CarMicService::class.java).setAction(ACTION_STOP)
+            try {
+                context.startService(intent)
+            } catch (e: IllegalStateException) {
+                Log.w(LOG_TAG, "Unable to send stop to Car mic service: ${e.message}")
+                // Active means startForeground() is behind us, so stopping directly is safe.
+                if (active) context.stopService(intent)
+            }
         }
     }
 }

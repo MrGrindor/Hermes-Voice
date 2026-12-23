@@ -114,6 +114,18 @@ green (update them where the spec changes behaviour) and add the tests named bel
   residual prompt-injection risk (device actions capped at 5, deduped, cancel_reminders keyword-guarded, call is
   dialer-only, web_search is a fixed encoded DuckDuckGo URL; other actions still auto-run).
 
+## S10 — Sign-in state is atomic and refreshes are guarded (v0.5.0)
+- One `RefreshGate` serialises token refreshes for the whole process, however many `HermesClient`s exist.
+- Server URL, tokens, account label and session id change in single `SharedPreferences` edits under one lock
+  (`SettingsStore.saveTokens` / `clearAuth` / `changeServer`) and are read as one `AuthSnapshot`.
+- A refresh result is stored, or a rejected refresh signs out, only while server and tokens are still the ones the
+  refresh used. A late response therefore cannot undo Disconnect, reach a new server or erase a newer sign-in.
+- Each request takes server and token from the same snapshot, so a token never goes to a server that did not issue it.
+- Sign-in: the browser is resolved before anything starts; the result notification is posted directly from
+  `NativeAuthFlow`. `AuthCallbackService` and `CarMicService` are stopped by a command that queues behind their start
+  (`stopService()` before `startForeground()` crashes the app), and the Car mic switch follows
+  `CarMicService.activeState`.
+
 ## Report
 Changed/added files, exact test counts from `app/build/test-results/testDebugUnitTest/*.xml`, anything not done.
 Do not commit, do not bump versions.

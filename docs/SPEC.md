@@ -199,7 +199,7 @@ Use this (after login) for "Save & test".
 Transport details: use `okhttp3.OkHttpClient` with `pingInterval(20s)`, `readTimeout` long enough (0 default for
 WS is fine; set connect/read timeouts for HTTP calls only). Run all blocking work on `Dispatchers.IO`.
 HTTP calls are enqueued and cancelled with their coroutine; only a token refresh runs to completion, because its
-response carries the rotated refresh token. Generic `catch` blocks check for cancellation before they touch UI state.
+response carries the rotated refresh token. All clients derive from one process-wide root (`HermesHttp`). Generic `catch` blocks check for cancellation before they touch UI state.
 Use a `Channel`/`LinkedBlockingQueue` or `CompletableDeferred` map keyed by request id inside the
 `WebSocketListener` (`onMessage`, `onFailure`, `onClosed`); convert failures into exceptions the ViewModel shows.
 Note the gateway is fine with one JSON message per WebSocket text frame.
@@ -299,14 +299,17 @@ Numbers in JSON may arrive as `Int`, `Double` or String — coerce safely.
   `alarmManager.canScheduleExactAlarms()` is false on API 31+, fall back to `setAndAllowWhileIdle`).
   `PendingIntent.getBroadcast(context, requestCode, Intent(context, ReminderReceiver::class.java).putExtra("id", id),
   FLAG_UPDATE_CURRENT or FLAG_IMMUTABLE)`.
-- `ReminderReceiver.onReceive`: look up the reminder by id, remove it from the store, then post a notification:
+- Every change to the list is a read-modify-write under one process-wide lock (`ReminderStore`).
+- `ReminderReceiver.onReceive`: remove the reminder from the store first, whether or not it can be shown (a fired
+  reminder left there would be re-armed forever), then, if notifications are allowed, post one:
   channel `reminders` (IMPORTANCE_HIGH, sound default), `NotificationCompat.Builder` from `androidx.core.app`
   (available via core-ktx), small icon `R.drawable.ic_stat_voice` (create a simple white vector),
   title `Reminder`, text = reminder text, `setAutoCancel(true)`, content intent → `MainActivity`. Guard with
   POST_NOTIFICATIONS permission check (`NotificationManagerCompat.areNotificationsEnabled()`).
-- `BootReceiver` (`ACTION_BOOT_COMPLETED`, permission `RECEIVE_BOOT_COMPLETED`): reschedule all future
-  reminders from the store (drop past ones).
-- Also reschedule on app start (idempotent; same PendingIntent requestCode = `id.hashCode()`).
+- `BootReceiver` (`ACTION_BOOT_COMPLETED`, permission `RECEIVE_BOOT_COMPLETED`): reschedule all
+  reminders from the store (ones that came due meanwhile fire about a second later).
+- Also reschedule on app start, once per process (idempotent; same PendingIntent requestCode = `id.hashCode()`).
+  Both run on a background thread and rewrite the store only when invalid entries had to be pruned.
 - `id`: short random string (e.g. 6 hex chars) or incrementing integer string.
 
 ---
@@ -347,18 +350,29 @@ Resources:
 MainActivity.kt        Assist overlay activity: Compose UI + permissions + orchestration via VoiceViewModel
 VoiceViewModel.kt      State machine (UiState), calls HermesClient / VoiceRecorder / DeviceActions
 SettingsActivity.kt    Settings form (also Compose) + "Save & test"
+AuthSession.kt         access tokens: process-wide single-flight refresh, guarded against sign-out/new sign-in
+HermesHttp.kt          the shared OkHttp clients
 HermesClient.kt        login, wsTicket, transcribe(WAV), speak(text), runTurn(text, sessionId, onDelta)
 GatewayTurnRunner.kt   one turn over the gateway WebSocket: resume/create, submit, stop on cancel/timeout
 GatewayTurn.kt         which events belong to our prompt, and how the turn ended (pure, JVM-tested)
 VoiceRecorder.kt       AudioRecord loop using VoiceEndpointer; returns ShortArray or NO_SPEECH
+RecordingControl.kt    per-recording stop token, stop-on-cancel, one-recording-at-a-time microphone gate
+FocusHold.kt           audio focus of the phone path: one balanced request per recording / reply
 VoiceEndpointer.kt     pure VAD state machine
 WavEncoder.kt          pure WAV encoding
 Prompts.kt             prompt builder (§6)
 DeviceActionParser.kt  pure parser (§7)
 DeviceActions.kt       native action executor (§8)
-Reminders.kt           store + AlarmManager scheduling + ReminderReceiver + BootReceiver
+Reminders.kt           AlarmManager scheduling + ReminderReceiver + BootReceiver
+ReminderStore.kt       the locked reminder list (pure, JVM-tested)
 SettingsStore.kt       SharedPreferences wrapper (§2) + URL helpers
 ```
+
+Recording and playback (since v0.5.0): the stop token is created before "Listening…" is shown and is never reset, so
+an early Stop counts. Cancelling a turn stops `AudioRecord` even while `read()` is blocked, and a new recording waits
+up to 1 s for the previous one to release the microphone. Recording holds transient-exclusive audio focus and a spoken
+reply transient-may-duck focus; losing focus ends the recording (discarded) or the speech (the text stays), and it is
+not requested again. A refused request (e.g. during a call) is logged and does not block recording or speech.
 
 `VoiceViewModel` exposes `StateFlow<UiState>` with: phase, userText, replyText, actionResults (list),
 partialReply, error, canRetry, etc. Keep the activity composable dumb.

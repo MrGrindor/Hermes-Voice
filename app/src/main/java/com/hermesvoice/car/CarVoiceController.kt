@@ -20,6 +20,7 @@ import com.hermesvoice.Prompts
 import com.hermesvoice.R
 import com.hermesvoice.RecordingResult
 import com.hermesvoice.SettingsStore
+import com.hermesvoice.StopToken
 import com.hermesvoice.VoiceRecorder
 import com.hermesvoice.WavEncoder
 import com.hermesvoice.rethrowIfCancelled
@@ -56,7 +57,7 @@ class CarVoiceController(context: CarContext) {
     private val appContext = context.applicationContext
     private val settings = SettingsStore(appContext)
     private val client = HermesClient(settings)
-    private val recorder = VoiceRecorder()
+    private val recorder = VoiceRecorder(appContext)
     private val deviceActions = DeviceActions(appContext)
     /** NOTE_CAR_MIC_SILENT: shown instead of [NOTE_NO_SPEECH] when the car-mic stream was silent. */
     private val noteCarMicSilent: String = appContext.getString(R.string.car_note_car_mic_silent)
@@ -80,6 +81,9 @@ class CarVoiceController(context: CarContext) {
     var onStateChanged: (() -> Unit)? = null
 
     private var activeJob: Job? = null
+
+    /** Belongs to the recording that is (or is about to be) running; only used on the main thread. */
+    private var stopToken = StopToken()
     private var previousJob: Job? = null
     private val playerLock = Any()
     private var activePlayer: MediaPlayer? = null
@@ -93,8 +97,7 @@ class CarVoiceController(context: CarContext) {
     fun onTalk() {
         when (state.phase) {
             CarPhase.LISTENING -> {
-                recorder.requestStopEarly()
-                carMicRecorder?.requestStopEarly()
+                stopToken.request()
             }
             CarPhase.THINKING -> Unit
             CarPhase.SPEAKING -> {
@@ -137,6 +140,8 @@ class CarVoiceController(context: CarContext) {
         cancelActiveJobAndPlayback()
         val jobToJoin = previousJob
         previousJob = null
+        val stop = StopToken()
+        stopToken = stop
 
         updateState {
             it.copy(
@@ -160,7 +165,7 @@ class CarVoiceController(context: CarContext) {
                 // foreground-service toggle. Only when the host has none does the phone
                 // microphone come in - and Android only gives a background app sound from it
                 // while the microphone foreground service is already running.
-                val carOutcome = carMicRecorder?.record()
+                val carOutcome = carMicRecorder?.record(stop)
                 val silentStream = carOutcome is CarMicOutcome.Result && carOutcome.silentStream
                 val result = if (carOutcome is CarMicOutcome.Result) {
                     carOutcome.result
@@ -174,7 +179,8 @@ class CarVoiceController(context: CarContext) {
                     }
                     return@launch
                 } else {
-                    recorder.record()
+                    // Takes its own audio focus; the car recorder has given its focus back by now.
+                    recorder.record(stop)
                 }
                 when (result) {
                     is RecordingResult.NoSpeech -> {
@@ -352,12 +358,19 @@ class CarVoiceController(context: CarContext) {
                 true
             }
             player.setOnPreparedListener { mp ->
-                if (cont.isActive) {
-                    requestPlaybackFocus()
-                    mp.start()
-                    Log.i(LOG_TAG, "car TTS playback started (${mp.duration} ms)")
-                    startCaptionTicker(mp, text)
-                } else {
+                try {
+                    if (cont.isActive) {
+                        requestPlaybackFocus()
+                        mp.start()
+                        Log.i(LOG_TAG, "car TTS playback started (${mp.duration} ms)")
+                        startCaptionTicker(mp, text)
+                    } else {
+                        finish()
+                    }
+                } catch (e: Exception) {
+                    // The player was released or failed meanwhile: this runs on the main looper,
+                    // where an exception would take the app down.
+                    Log.w(LOG_TAG, "car TTS start failed: ${describe(e)}")
                     finish()
                 }
             }
@@ -447,8 +460,6 @@ class CarVoiceController(context: CarContext) {
 
     fun cancelActive() {
         cancelActiveJobAndPlayback()
-        recorder.requestStopEarly()
-        carMicRecorder?.requestStopEarly()
         updateState {
             it.copy(
                 phase = CarPhase.IDLE,

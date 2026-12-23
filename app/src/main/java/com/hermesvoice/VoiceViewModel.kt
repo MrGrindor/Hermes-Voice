@@ -1,7 +1,6 @@
 package com.hermesvoice
 
 import android.app.Application
-import android.media.AudioAttributes
 import android.media.MediaPlayer
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -44,7 +43,7 @@ data class UiState(
 class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     val settingsStore = SettingsStore(application)
     private val hermesClient = HermesClient(settingsStore)
-    private val voiceRecorder = VoiceRecorder()
+    private val voiceRecorder = VoiceRecorder(application)
     private val deviceActions = DeviceActions(application)
 
     private val _uiState = MutableStateFlow(
@@ -56,6 +55,9 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     private var activeJob: Job? = null
+
+    /** Belongs to the recording that is (or is about to be) running; only used on the main thread. */
+    private var stopToken = StopToken()
     private var lastPromptForRetry: String? = null
     private val playerLock = Any()
     private var activePlayer: MediaPlayer? = null
@@ -116,10 +118,10 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     fun onMicTapped() {
         when (_uiState.value.phase) {
             VoicePhase.Listening -> {
-                voiceRecorder.requestStopEarly()
+                stopToken.request()
             }
             VoicePhase.Speaking -> {
-                stopPlayback()
+                cancelActiveWork()
                 startListening()
             }
             else -> {
@@ -134,6 +136,8 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         cancelActiveWork()
+        val stop = StopToken()
+        stopToken = stop
         activeJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -146,7 +150,8 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            val result = voiceRecorder.record(onLevel = { level ->
+            // Waits (briefly) for a cancelled recording to let go of the microphone.
+            val result = voiceRecorder.record(stop, onLevel = { level ->
                 _uiState.update { cur ->
                     if (cur.phase == VoicePhase.Listening) cur.copy(micLevel = level) else cur
                 }
@@ -338,6 +343,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     /** Plays [file] to completion (or error/cancellation), then releases the player and deletes it. */
     private suspend fun playAudioFile(file: File) = suspendCancellableCoroutine<Unit> { cont ->
         val player = MediaPlayer()
+        val focus = FocusHold.forSpeech(getApplication())
         synchronized(playerLock) {
             activePlayer?.let { releaseQuietly(it) }
             activePlayer = player
@@ -349,6 +355,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     activePlayer = null
                 }
             }
+            focus.release()
             releaseQuietly(player)
             try {
                 file.delete()
@@ -366,12 +373,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         cont.invokeOnCancellation { releaseAndDeleteFile() }
 
         try {
-            player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
+            player.setAudioAttributes(ASSISTANT_SPEECH)
             player.setDataSource(file.absolutePath)
             player.setOnCompletionListener { finishPlayback() }
             player.setOnErrorListener { _, _, _ ->
@@ -379,9 +381,17 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 true
             }
             player.setOnPreparedListener { mp ->
-                if (cont.isActive) {
-                    mp.start()
-                } else {
+                try {
+                    if (cont.isActive) {
+                        // Another app taking over (e.g. a call) ends the speech; the text stays.
+                        focus.acquire(onLost = ::finishPlayback)
+                        mp.start()
+                    } else {
+                        finishPlayback()
+                    }
+                } catch (_: Exception) {
+                    // The player was released or failed meanwhile: this runs on the main looper,
+                    // where an exception would take the app down.
                     finishPlayback()
                 }
             }
@@ -396,7 +406,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         activeJob = null
         stopPlayback()
         _uiState.update { cur ->
-            if (cur.phase == VoicePhase.Listening) {
+            if (cur.phase == VoicePhase.Listening || cur.phase == VoicePhase.Speaking) {
                 cur.copy(
                     phase = VoicePhase.Idle,
                     statusText = idleStatus(cur.isConfigured),

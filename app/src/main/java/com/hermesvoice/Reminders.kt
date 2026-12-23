@@ -9,21 +9,17 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import org.json.JSONArray
-import org.json.JSONObject
 import java.util.UUID
-
-data class ReminderEntry(
-    val id: String,
-    val text: String,
-    val triggerAt: Long,
-)
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
 /**
  * Reminders persisted as JSON in [SettingsStore.remindersJson] and fired by AlarmManager into
  * [ReminderReceiver]. Alarms are re-armed on app start and after boot ([rescheduleAll]).
+ * [ReminderStore] owns the list.
  */
 object Reminders {
     const val CHANNEL_ID = "reminders"
@@ -31,77 +27,59 @@ object Reminders {
     const val MAX_REMINDERS = 50
     const val MAX_TEXT_LENGTH = 200
 
+    private val rescheduledOnAppStart = AtomicBoolean(false)
+
     fun clampText(text: String): String = text.trim().take(MAX_TEXT_LENGTH)
 
     fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(6)
 
-    fun loadAll(context: Context): List<ReminderEntry> {
-        val out = mutableListOf<ReminderEntry>()
-        try {
-            val arr = JSONArray(SettingsStore(context).remindersJson)
-            for (i in 0 until arr.length()) {
-                if (out.size >= MAX_REMINDERS) break
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id", "")
-                val text = clampText(obj.optString("text", ""))
-                val triggerAt = obj.optLong("triggerAt", 0L)
-                if (id.isNotEmpty() && text.isNotEmpty() && triggerAt > 0L) {
-                    out.add(ReminderEntry(id = id, text = text, triggerAt = triggerAt))
-                }
-            }
-        } catch (_: Exception) {
-            // Corrupt storage: keep whatever parsed so far (the next save rewrites it cleanly).
-        }
-        return out
-    }
-
-    fun saveAll(context: Context, entries: List<ReminderEntry>) {
-        val arr = JSONArray()
-        for (entry in entries.take(MAX_REMINDERS)) {
-            arr.put(
-                JSONObject()
-                    .put("id", entry.id)
-                    .put("text", clampText(entry.text))
-                    .put("triggerAt", entry.triggerAt)
-            )
-        }
-        SettingsStore(context).remindersJson = arr.toString()
-    }
-
     fun schedule(context: Context, id: String, text: String, triggerAt: Long): Boolean {
         val appContext = context.applicationContext
-        val clampedText = clampText(text)
-        val existing = loadAll(appContext).filterNot { it.id == id }
-        if (existing.size >= MAX_REMINDERS) {
-            return false
+        return store(appContext).add(ReminderEntry(id = id, text = clampText(text), triggerAt = triggerAt)) {
+            scheduleAlarm(appContext, id, triggerAt)
         }
-        val updated = existing.plus(ReminderEntry(id = id, text = clampedText, triggerAt = triggerAt))
-        saveAll(appContext, updated)
-        scheduleAlarm(appContext, id, triggerAt)
-        return true
     }
 
     fun cancelAll(context: Context): Int {
         val appContext = context.applicationContext
-        val existing = loadAll(appContext)
         val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-        for (entry in existing) {
+        return store(appContext).removeAll { entry ->
             alarmManager?.cancel(reminderPendingIntent(appContext, entry.id))
         }
-        saveAll(appContext, emptyList())
-        return existing.size
     }
 
-    /** Re-arms every stored reminder; ones already due fire about a second from now. */
-    fun rescheduleAll(context: Context) {
+    /**
+     * Re-arms every stored reminder; ones already due fire about a second from now. Not for the
+     * main thread: it may make one system call per reminder.
+     */
+    private fun rescheduleAll(context: Context) {
         val appContext = context.applicationContext
         val now = System.currentTimeMillis()
-        val entries = loadAll(appContext)
-        saveAll(appContext, entries)
-        for (entry in entries) {
-            val alarmAt = if (entry.triggerAt <= now) now + 1_000L else entry.triggerAt
-            scheduleAlarm(appContext, entry.id, alarmAt)
+        try {
+            store(appContext).rearm { entry ->
+                val alarmAt = if (entry.triggerAt <= now) now + 1_000L else entry.triggerAt
+                scheduleAlarm(appContext, entry.id, alarmAt)
+            }
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "re-arming reminders failed: ${e.message}")
         }
+    }
+
+    /** [rescheduleAll] in the background; [onDone] runs on that thread afterwards. */
+    fun rescheduleInBackground(context: Context, onDone: () -> Unit = {}) {
+        val appContext = context.applicationContext
+        thread(name = "reminders-reschedule") {
+            try {
+                rescheduleAll(appContext)
+            } finally {
+                onDone()
+            }
+        }
+    }
+
+    /** Alarms outlive the activity, so once per process is enough. */
+    fun rescheduleOnAppStart(context: Context) {
+        if (rescheduledOnAppStart.compareAndSet(false, true)) rescheduleInBackground(context)
     }
 
     fun canPostNotifications(context: Context): Boolean {
@@ -110,14 +88,12 @@ object Reminders {
             context.hasPermission(Manifest.permission.POST_NOTIFICATIONS)
     }
 
-    fun removeById(context: Context, id: String): ReminderEntry? {
-        val appContext = context.applicationContext
-        val all = loadAll(appContext)
-        val found = all.firstOrNull { it.id == id }
-        if (found != null) {
-            saveAll(appContext, all.filterNot { it.id == id })
-        }
-        return found
+    fun removeById(context: Context, id: String): ReminderEntry? =
+        store(context.applicationContext).remove(id)
+
+    private fun store(context: Context): ReminderStore {
+        val settings = SettingsStore(context)
+        return ReminderStore(read = { settings.remindersJson }, write = { settings.remindersJson = it })
     }
 
     fun ensureChannel(context: Context) {
@@ -170,9 +146,9 @@ object Reminders {
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val id = intent.getStringExtra(Reminders.EXTRA_REMINDER_ID) ?: return
-        if (!Reminders.canPostNotifications(context)) return
-
+        // Fired means done, shown or not: left in the store it would be re-armed forever.
         val entry = Reminders.removeById(context, id) ?: return
+        if (!Reminders.canPostNotifications(context)) return
 
         Reminders.ensureChannel(context)
         val contentIntent = PendingIntent.getActivity(
@@ -210,7 +186,8 @@ class ReminderReceiver : BroadcastReceiver() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            Reminders.rescheduleAll(context)
+            val pending = goAsync()
+            Reminders.rescheduleInBackground(context, onDone = { pending.finish() })
         }
     }
 }

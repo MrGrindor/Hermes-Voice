@@ -217,15 +217,16 @@ export PATH="$JAVA_HOME/bin:$PATH"
 - Source layout (`app/src/main/java/com/hermesvoice/`): `MainActivity` (assist overlay UI), `VoiceViewModel`
   (state machine), `SettingsActivity`, `NativeAuth` (PKCE + loopback OAuth callback server), `NativeAuthFlow`
   (application-scoped OAuth state machine), `AuthCallbackService` (`dataSync` foreground service keeping the
-  process awake during browser sign-in), `HermesClient`
-  (sign-in + audio HTTP), `GatewayTurnRunner` / `GatewayTurn` (one agent turn over the WebSocket JSON-RPC),
-  `VoiceRecorder` / `VoiceEndpointer` / `PcmFrameAssembler` / `WavEncoder`
+  process awake during browser sign-in), `AuthSession`
+  (token refresh), `HermesHttp` (shared OkHttp clients), `HermesClient` (sign-in + audio HTTP), `GatewayTurnRunner` / `GatewayTurn` (one agent turn over the WebSocket JSON-RPC),
+  `VoiceRecorder` / `RecordingControl` / `FocusHold` / `VoiceEndpointer` / `PcmFrameAssembler` / `WavEncoder`
   (audio), `Prompts`, `DeviceActionParser`, `DeviceActions`, `Reminders` (+ `ReminderReceiver`,
-  `BootReceiver`), `SettingsStore`.
+  `BootReceiver`), `ReminderStore`, `SettingsStore`.
 - Tests: JVM unit tests covering PKCE / authorize URLs / loopback callback parsing & server (incl. state
   validation), device-action guards and parser (blocks, cap/dedupe, malformed/deep JSON, CRLF, unclosed
   fences), WAV header, VAD end-pointing (incl. scattered noise), PCM frame assembly for short reads, URL
-  normalisation/cleartext policy, prompt contents.
+  normalisation/cleartext policy, prompt contents, token refresh races, the reminder store, recording stop/hand-over
+  and audio focus bookkeeping.
 - Release signing: configure your own release keystore in `keystore.properties` (gitignored — never commit the keystore or passwords). Keep it safe — losing it means future updates cannot install over yours.
 - Emulator notes (for headless CI-like testing): use an AOSP `default;x86_64` image. Without KVM, run
   `ANDROID_I_WANT_MY_TCG=yes emulator -avd hv_phone -accel off -gpu swiftshader_indirect -no-window -no-audio`;

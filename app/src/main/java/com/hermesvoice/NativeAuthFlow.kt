@@ -45,14 +45,15 @@ object NativeAuthFlow {
         val appContext = context.applicationContext
 
         // Cancel any in-flight flow before starting a new one.
-        abandonActiveFlow()
+        val previousFlowId = abandonActiveFlow()
+        SignInNotifications.cancelResult(appContext)
 
         val server = CallbackServer()
         val port = try {
             server.start()
         } catch (e: Exception) {
             server.close()
-            AuthCallbackService.stop(appContext)
+            AuthCallbackService.stop(appContext, previousFlowId)
             throw e
         }
 
@@ -77,7 +78,7 @@ object NativeAuthFlow {
         }
 
         Log.i(LOG_TAG, "sign-in started, port=$port")
-        AuthCallbackService.start(appContext)
+        AuthCallbackService.start(appContext, flowId)
 
         val job = scope.launch {
             try {
@@ -116,11 +117,12 @@ object NativeAuthFlow {
                 Log.i(LOG_TAG, "exchanging authorization code")
 
                 val client = HermesClient(SettingsStore(appContext))
-                client.exchangeNativeCode(code, verifier)
+                client.exchangeNativeCode(safeBaseUrl, code, verifier)
                 val label = client.connectionSummary()
                 if (updateStateIfCurrent(flowId, AuthFlowState.Succeeded(label))) {
                     Log.i(LOG_TAG, "signed in")
-                    AuthCallbackService.finish(appContext, success = true, label = label)
+                    SignInNotifications.postSuccess(appContext, label)
+                    AuthCallbackService.stop(appContext, flowId)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -146,8 +148,8 @@ object NativeAuthFlow {
     }
 
     fun cancel(context: Context) {
-        abandonActiveFlow()
-        AuthCallbackService.stop(context.applicationContext)
+        val flowId = abandonActiveFlow()
+        AuthCallbackService.stop(context.applicationContext, flowId)
     }
 
     fun reset() {
@@ -159,11 +161,16 @@ object NativeAuthFlow {
         }
     }
 
-    /** Invalidates the current flow (if any), returns to Idle and releases its job and server. */
-    private fun abandonActiveFlow() {
+    /**
+     * Invalidates the current flow (if any), returns to Idle and releases its job and server.
+     * Returns the id of the abandoned flow.
+     */
+    private fun abandonActiveFlow(): Long {
+        val flowId: Long
         val oldJob: Job?
         val oldServer: CallbackServer?
         synchronized(lock) {
+            flowId = activeFlowId
             activeFlowId += 1L
             oldJob = activeJob
             activeJob = null
@@ -173,12 +180,13 @@ object NativeAuthFlow {
         }
         oldJob?.cancel()
         oldServer?.close()
+        return flowId
     }
 
     private fun failFlow(flowId: Long, appContext: Context, message: String) {
         if (updateStateIfCurrent(flowId, AuthFlowState.Failed(message))) {
             Log.i(LOG_TAG, "sign-in failed: $message")
-            AuthCallbackService.finish(appContext, success = false, label = null)
+            AuthCallbackService.stop(appContext, flowId)
         }
     }
 

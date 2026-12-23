@@ -1,10 +1,13 @@
 package com.hermesvoice
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
@@ -17,27 +20,41 @@ sealed class RecordingResult {
 }
 
 /** Records one utterance from the phone microphone at [SAMPLE_RATE], ended by [VoiceEndpointer]. */
-class VoiceRecorder {
-    private val stopRequested = AtomicBoolean(false)
-
-    /** Ends the current recording after the next read, keeping what was captured so far. */
-    fun requestStopEarly() {
-        stopRequested.set(true)
+class VoiceRecorder(private val context: Context) {
+    /**
+     * [stop] ends the recording after the next read, keeping what was captured so far. Losing
+     * audio focus (e.g. to a phone call) ends it as [RecordingResult.Cancelled].
+     */
+    suspend fun record(
+        stop: StopToken,
+        onLevel: (Float) -> Unit = {},
+    ): RecordingResult = withContext(Dispatchers.IO) {
+        micGate.hold(busy = { RecordingResult.Error("Microphone is still busy — try again") }) {
+            if (stop.isRequested) return@hold RecordingResult.Cancelled
+            val focus = FocusHold.forRecording(context)
+            val focusLost = AtomicBoolean(false)
+            try {
+                focus.acquire(onLost = { focusLost.set(true) })
+                capture(stop, focusLost, onLevel)
+            } finally {
+                focus.release()
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
-    suspend fun record(
-        onLevel: (Float) -> Unit = {},
-    ): RecordingResult = withContext(Dispatchers.IO) {
-        stopRequested.set(false)
-
+    private suspend fun capture(
+        stop: StopToken,
+        focusLost: AtomicBoolean,
+        onLevel: (Float) -> Unit,
+    ): RecordingResult {
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
         if (minBuf <= 0) {
-            return@withContext RecordingResult.Error("Microphone unavailable on this device")
+            return RecordingResult.Error("Microphone unavailable on this device")
         }
 
         val bufferSizeBytes = maxOf(minBuf, CHUNK_SAMPLES * 2 * 4)
@@ -50,14 +67,14 @@ class VoiceRecorder {
                 bufferSizeBytes,
             )
         } catch (_: SecurityException) {
-            return@withContext RecordingResult.Error("Microphone permission needed")
+            return RecordingResult.Error("Microphone permission needed")
         } catch (e: Exception) {
-            return@withContext RecordingResult.Error("Could not initialize microphone: ${e.message ?: "error"}")
+            return RecordingResult.Error("Could not initialize microphone: ${e.message ?: "error"}")
         }
 
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
-            return@withContext RecordingResult.Error("Could not start microphone")
+            return RecordingResult.Error("Could not start microphone")
         }
 
         val endpointer = VoiceEndpointer(adaptiveLevel = AdaptiveSpeechLevel())
@@ -83,14 +100,26 @@ class VoiceRecorder {
             }
         }
 
-        try {
-            recorder.startRecording()
+        fun stopRecorder() {
+            try {
+                if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    recorder.stop()
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        fun CoroutineScope.readUntilDone(): RecordingResult {
             while (isActive) {
                 val read = recorder.read(readBuf, 0, CHUNK_SAMPLES)
+                if (focusLost.get()) return RecordingResult.Cancelled
                 if (read < 0) {
-                    return@withContext RecordingResult.Error("Microphone read failed ($read)")
+                    return RecordingResult.Error("Microphone read failed ($read)")
                 }
-                if (read == 0) continue
+                if (read == 0) {
+                    if (stop.isRequested) return finishOnStopRequest()
+                    continue
+                }
 
                 val frames = assembler.append(readBuf, read)
                 for (frame in frames) {
@@ -100,37 +129,48 @@ class VoiceRecorder {
                     val rms = VoiceEndpointer.computeRms(frame)
                     onLevel((rms / LEVEL_FULL_SCALE_RMS).toFloat().coerceIn(0f, 1f))
 
-                    if (stopRequested.get()) {
-                        return@withContext finishOnStopRequest()
+                    if (stop.isRequested) {
+                        return finishOnStopRequest()
                     }
 
                     when (endpointer.onFrame(frame)) {
                         VoiceEndpointer.Decision.CONTINUE -> Unit
                         VoiceEndpointer.Decision.DONE -> {
                             flushRemainder()
-                            return@withContext RecordingResult.Recorded(flatten(chunks, totalSamples))
+                            return RecordingResult.Recorded(flatten(chunks, totalSamples))
                         }
                         VoiceEndpointer.Decision.NO_SPEECH_TIMEOUT -> {
                             flushRemainder()
-                            return@withContext RecordingResult.NoSpeech
+                            return RecordingResult.NoSpeech
                         }
                     }
                 }
 
-                if (stopRequested.get()) {
-                    return@withContext finishOnStopRequest()
+                if (stop.isRequested) {
+                    return finishOnStopRequest()
                 }
             }
-            RecordingResult.Cancelled
+            return RecordingResult.Cancelled
+        }
+
+        try {
+            // Released only after this scope, so the stop on cancellation never meets a released
+            // recorder.
+            return coroutineScope {
+                recorder.startRecording()
+                // A cancelled turn must let go of the microphone even while read() is blocked.
+                val watch = stopOnCancel(::stopRecorder)
+                try {
+                    readUntilDone()
+                } finally {
+                    watch.cancel()
+                }
+            }
         } catch (e: Exception) {
-            RecordingResult.Error("Recording failed: ${e.message ?: "error"}")
+            rethrowIfCancelled(e)
+            return RecordingResult.Error("Recording failed: ${e.message ?: "error"}")
         } finally {
-            try {
-                if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    recorder.stop()
-                }
-            } catch (_: Exception) {
-            }
+            stopRecorder()
             recorder.release()
             onLevel(0f)
         }
@@ -149,6 +189,9 @@ class VoiceRecorder {
     companion object {
         const val SAMPLE_RATE = 16000
         const val CHUNK_SAMPLES = 1600 // 100 ms at 16 kHz
+
+        /** Process-wide: the phone app and the car screen's fallback share the one microphone. */
+        private val micGate = MicGate()
         private const val LEVEL_FULL_SCALE_RMS = 5000.0 // RMS shown as a full mic-level bar
     }
 }
