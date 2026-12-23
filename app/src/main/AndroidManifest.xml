@@ -101,6 +101,12 @@
             android:name="com.google.android.gms.car.application"
             android:resource="@xml/automotive_app_desc" />
 
+        <!-- Car App Library 1.8.0 requires this declaration; without it the host handshake
+             fails at getAppInfo ("Min API level not declared in manifest"). -->
+        <meta-data
+            android:name="androidx.car.app.minCarApiLevel"
+            android:value="1" />
+
         <receiver
             android:name=".ReminderReceiver"
             android:exported="false" />

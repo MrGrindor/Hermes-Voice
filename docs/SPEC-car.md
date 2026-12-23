@@ -224,6 +224,10 @@ then tap Talk.`) unless `CarMicService.active`.
 - `HermesCarAppService.createHostValidator()` allowlist format (`[digest,package]`) and both
   release digests were verified against the 1.8.0 library source and the real release APKs
   (Gearslip 0.5.4-alpha, myCar 0.8.2-alpha).
+- The manifest must declare `<meta-data android:name="androidx.car.app.minCarApiLevel"
+  android:value="1" />`: Car App Library 1.8.0 throws "Min API level not declared in manifest"
+  from `AppInfo.create` otherwise, and Gearslip rejects the app at `getAppInfo`. Found by
+  running the Gearslip CarPreview harness on the test phone.
 - `CarVoiceController` uses `applicationContext`, a `CoroutineExceptionHandler`, a bounded
   (400 ms) join of a cancelled job, and `ensureActive()` after the blocking agent turn, so a
   cancelled turn holds neither "Listening…" nor a stale state update. Car TTS temp files use the
