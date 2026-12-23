@@ -106,6 +106,33 @@ closes automatically 6 s after a spoken exchange.
 Examples: *"Set a timer for 10 minutes"*, *"Set an alarm for 6:45 am"*, *"Remind me in an hour to call the
 dentist"*, *"Open Spotify"*, *"Search for a recipe for lentil soup"*, *"Turn off the flashlight"*.
 
+## Car (Gearslip / myCar / Android Auto)
+
+Starting in **v0.4.0**, Hermes Voice includes a Car App Library templated tile (**Hermes**) so you can talk
+to Hermes from the car screen.
+
+- **Where to find it**: open the car launcher (e.g. **Gearslip → Apps → Hermes**, or **myCar**).
+- **Voice input**: tap **Talk** to record (and **Stop** to finish early, or **Talk** while Hermes is speaking
+  to barge in), or **New chat** to start a fresh conversation. Recording uses the **phone microphone** via the
+  same 16 kHz VAD recorder as the phone app — Gearslip's and myCar's template hosts return `null` for the car
+  microphone (`openMicrophone`), so keep the phone within earshot in the car.
+- **Car mic switch**: Android only lets a background app record when a microphone-type foreground service is
+  already running, so before driving turn on **Car mic** in **Hermes Voice → Settings** (a persistent
+  notification appears; tap **Stop** in it or switch it off when done). Without it the car tile shows
+  *Car mic off* when you tap Talk. The service has to be started from the phone's UI — Android 11+ gives a
+  microphone foreground service no audio if it is started from the background, and a car screen tap cannot
+  grant that.
+- **Connection & replies**: reuses the phone app's Hermes connection (same OAuth tokens and session). Connect
+  once in **Hermes Voice → Settings → Connect** on the phone and grant Microphone permission there first.
+  Replies are always read aloud in the car.
+- **Phone actions**: device actions requested by Hermes (timers, reminders, alarms, etc.) execute on the phone
+  and are summarized in the **Done** row on the car screen.
+- **Host allowlist**: release builds accept only the verified release signing certificates for **Gearslip**
+  (`app.seb3thehacker.gearslip`) and **myCar** (`io.github.sirionero.mycar`) plus Google's Android Auto /
+  Android Automotive hosts (from the Car App Library's sample allowlist) listed in
+  `app/src/main/res/values/arrays.xml`. Debug builds accept all Car App hosts
+  (`HostValidator.ALLOW_ALL_HOSTS_VALIDATOR`) for development and test harnesses.
+
 ## Security & privacy
 
 - No Google Play Services, no Firebase, no telemetry, no analytics. No INTERNET traffic except to your Hermes URL.

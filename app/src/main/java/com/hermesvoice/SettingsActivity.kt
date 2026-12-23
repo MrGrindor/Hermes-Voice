@@ -159,6 +159,22 @@ private fun SettingsScreen(
     val connecting = authState is AuthFlowState.Waiting || authState is AuthFlowState.Exchanging
     val busy = connecting || testing
 
+    var carMicOn by remember { mutableStateOf(CarMicService.active) }
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            try {
+                CarMicService.start(appContext)
+                carMicOn = true
+            } catch (e: Exception) {
+                isSuccess = false
+                isNeutralStatus = false
+                statusMessage = e.message ?: "Could not turn on Car mic"
+            }
+        }
+    }
+
     fun syncConnectionState() {
         isConnected = settingsStore.hasAuth
         accountLabel = settingsStore.accountLabel
@@ -166,6 +182,7 @@ private fun SettingsScreen(
 
     LaunchedEffect(resumeSeq) {
         syncConnectionState()
+        carMicOn = CarMicService.active
     }
 
     LaunchedEffect(authState) {
@@ -516,6 +533,50 @@ private fun SettingsScreen(
                 Switch(
                     checked = autoListen,
                     onCheckedChange = { autoListen = it },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Car mic",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    Text(
+                        text = "Let the Hermes car screen listen with this phone's microphone. Turn on before driving — a notification stays until you stop it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = carMicOn,
+                    onCheckedChange = { want ->
+                        if (!want) {
+                            CarMicService.stop(appContext)
+                            carMicOn = false
+                        } else if (
+                            ContextCompat.checkSelfPermission(
+                                appContext,
+                                Manifest.permission.RECORD_AUDIO,
+                            ) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else {
+                            try {
+                                CarMicService.start(appContext)
+                                carMicOn = true
+                            } catch (e: Exception) {
+                                isSuccess = false
+                                isNeutralStatus = false
+                                statusMessage = e.message ?: "Could not turn on Car mic"
+                            }
+                        }
+                    },
                 )
             }
 

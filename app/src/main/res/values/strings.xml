@@ -8,4 +8,21 @@
     <string name="mic_permission_needed">Microphone permission needed</string>
     <string name="open_app_settings">App settings</string>
     <string name="retry">Retry</string>
+
+    <string name="car_app_label">Hermes</string>
+    <string name="car_title">Hermes</string>
+    <string name="car_talk">Talk</string>
+    <string name="car_stop">Stop</string>
+    <string name="car_new_chat">New chat</string>
+    <string name="car_status_ready">Ready</string>
+    <string name="car_status_listening">Listening…</string>
+    <string name="car_status_thinking">Thinking…</string>
+    <string name="car_status_speaking">Speaking…</string>
+    <string name="car_status_not_connected">Not connected</string>
+    <string name="car_status_mic_needed">Microphone permission needed</string>
+    <string name="car_status_car_mic_off">Car mic off</string>
+    <string name="car_status_error">Error</string>
+    <string name="car_row_you">You</string>
+    <string name="car_row_hermes">Hermes</string>
+    <string name="car_row_done">Done</string>
 </resources>

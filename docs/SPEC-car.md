@@ -1,0 +1,251 @@
+# Hermes Voice — Car App tile (v0.4.0)
+
+Add a Car App Library templated app ("Hermes" tile) to Hermes Voice so the driver can talk
+to Hermes from the car screen. Primary hosts: **Gearslip** (`app.seb3thehacker.gearslip`,
+upstream AA-protocol client, no Google) and **myCar** (`io.github.sirionero.mycar`, fork).
+The tile runs in the existing app process on the phone and reuses the phone app's Hermes
+connection (same SettingsStore OAuth tokens, same Hermes session), HermesClient, Prompts,
+DeviceActionParser, DeviceActions, VoiceRecorder, WavEncoder.
+
+## Constraints
+- Add exactly ONE dependency: `androidx.car.app:app:1.8.0`. (If its `kotlin-stdlib 2.1.20`
+  transitive dependency breaks the Kotlin 2.0.21 build, pin the library to `1.7.0` instead —
+  the host allowlist works the same — and report the switch.)
+  - `gradle/libs.versions.toml`: `carApp = "1.8.0"` under `[versions]`;
+    `androidx-car-app = { module = "androidx.car.app:app", version.ref = "carApp" }` under `[libraries]`.
+  - `app/build.gradle.kts`: `implementation(libs.androidx.car.app)`.
+  - Do NOT add `app-projected` / `app-automotive` (we do not use CarAudioRecord, see "Mic").
+  - No other new dependencies. Do not change Kotlin/AGP/compileSdk/minSdk.
+- Do not change existing phone-app behaviour or security (0.3.0 stays); all existing unit tests must stay green.
+- Bump `versionCode = 5`, `versionName = "0.4.0"`.
+- No `startCarApp` "open phone app" action (Gearslip's host only logs startCarApp, so it would be a dead button).
+
+## Manifest
+Inside `<application>` in `app/src/main/AndroidManifest.xml`:
+
+```xml
+<service
+    android:name=".car.HermesCarAppService"
+    android:exported="true"
+    android:label="@string/car_app_label">
+    <intent-filter>
+        <action android:name="androidx.car.app.CarAppService" />
+        <category android:name="androidx.car.app.category.IOT" />
+    </intent-filter>
+</service>
+
+<meta-data
+    android:name="com.google.android.gms.car.application"
+    android:resource="@xml/automotive_app_desc" />
+```
+
+- `app/src/main/res/xml/automotive_app_desc.xml`:
+  ```xml
+  <?xml version="1.0" encoding="utf-8"?>
+  <automotiveApp>
+      <uses name="template" />
+  </automotiveApp>
+  ```
+- `app/src/main/res/values/arrays.xml`:
+  ```xml
+  <?xml version="1.0" encoding="utf-8"?>
+  <resources>
+      <!-- Hosts allowed to render the car app. Entry format: <sha256 of host signing cert>,<package> -->
+      <string-array name="hosts_allowlist">
+          <!-- Gearslip release signing certificate (twinksoftware/gearslip) -->
+          <item>4cc56ebdd13a54d260eca9b7e2b2ae6b30e2f225bfda8f508f0709edf084948b,app.seb3thehacker.gearslip</item>
+          <!-- myCar release signing certificate (SirioNero/MyCar) -->
+          <item>e477a4794b984927360e9ae4a31e87cb08a26c54e0e27e4334116d1c7cdccc31,io.github.sirionero.mycar</item>
+      </string-array>
+  </resources>
+  ```
+
+## HostValidator
+`CarAppService.createHostValidator()`:
+- If debuggable (`applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0`):
+  `HostValidator.ALLOW_ALL_HOSTS_VALIDATOR` (lets debug builds work with debug Gearslip/myCar and emulator harnesses).
+- Else: `HostValidator.Builder(applicationContext).addAllowedHosts(R.array.hosts_allowlist).build()`.
+- Library 1.8.0 does not support wildcard digests; release uses only the explicit entries above.
+
+## Classes (package `com.hermesvoice.car`)
+Use Car App Library 1.8.0 APIs. Gearslip offers car API level 8 and renders all 16 templates.
+Keep `minCarApiLevel` at its default (do not set `androidx.car.app.minCarApiLevel` metadata).
+Use only level-1 template APIs: `PaneTemplate`, `Pane`, `Row`, `ActionStrip`, `Action`, `CarIcon`,
+`CarColor`, `CarText`, `Screen.invalidate()`. Do NOT use `CarContext.requestPermissions`, `Header`
+(API 7), maps, or `CarAudioRecord`.
+
+### `HermesCarAppService : CarAppService()`
+- `override fun onCreateSession(): Session = HermesCarSession()`
+- `override fun createHostValidator(): HostValidator` as above.
+
+### `HermesCarSession : Session()`
+- `onCreateScreen(intent: Intent): Screen` → create one `CarVoiceController(carContext)` and return
+  `HermesCarScreen(carContext, controller)`.
+- Observe `lifecycle`: on `ON_DESTROY` call `controller.close()`.
+- Keep `onNewIntent` default.
+
+### `HermesCarScreen(carContext: CarContext, private val controller: CarVoiceController) : Screen(carContext)`
+- In `init`: `controller.onStateChanged = { invalidate() }`;
+  add a lifecycle observer: on `ON_STOP` call `controller.cancelActive()`; on `ON_DESTROY` clear
+  `controller.onStateChanged = null`.
+- `onGetTemplate(): Template` builds a `PaneTemplate`:
+  - `.setTitle("Hermes")` (string resource `car_title`)
+  - `Pane.Builder()` with at most **4 rows** (Gearslip pane-row limit 4):
+    1. **Status row** — title = status label by phase (see Strings): `Ready`, `Listening…`,
+       `Thinking…`, `Speaking…`, `Not connected`, `Microphone permission needed`, `Error`.
+       Add one text when `state.hint` is non-blank (fitted).
+    2. **You row** — only when `state.userText` is non-blank: title `You`, up to 2 texts
+       (`fit(userText, 78)`; remainder chunk as second text if any).
+    3. **Hermes row** — only when `state.replyText` is non-blank: title `Hermes`,
+       up to 2 texts (`fit(replyText, 78)`, remainder second text).
+    4. **Actions row** — only when `state.actionText` is non-blank: title `Done`,
+       one text `fit(actionText, 78)` (+ remainder second text).
+  - `.setActionStrip(ActionStrip.Builder() ... )`:
+    - Mic action: `Action.Builder().setTitle(<"Talk" | "Stop">).setIcon(CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_stat_voice)).setTint(CarColor.DEFAULT).build()).setOnClickListener { controller.onTalk() }.setEnabled(phase != THINKING).build()`
+      Title is `Stop` while `phase == LISTENING`, otherwise `Talk`.
+    - `Action.Builder().setTitle("New chat").setOnClickListener { controller.newConversation() }.build()`
+      (text-only action; keep the title ≤ 9 chars).
+  - No header action.
+
+### `CarVoiceController(context: CarContext)`
+Owns: `SettingsStore(context)`, `HermesClient(settings)`, `VoiceRecorder()`, `DeviceActions(context)`,
+`CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)`.
+
+State:
+```kotlin
+enum class CarPhase { IDLE, LISTENING, THINKING, SPEAKING, ERROR }
+data class CarUiState(
+    val phase: CarPhase = CarPhase.IDLE,
+    val userText: String = "",
+    val replyText: String = "",
+    val actionText: String = "",
+    val note: String = "",   // short transient note shown as hint in the status row, e.g. "Didn't hear anything — tap Talk and try again."
+    val hint: String = "",   // persistent hint (connection / permission / "Tap Talk and ask Hermes.")
+)
+```
+- `var onStateChanged: (() -> Unit)? = null` — invoked on the main thread after every state
+  change (the screen calls `invalidate()`).
+- Initial state hint:
+  - if `!settings.isConfigured` → `hint = "Not connected — open Hermes Voice on your phone → Settings → Connect, then reopen Hermes."`, phase IDLE.
+  - else → `hint = "Tap Talk and ask Hermes."`
+- `onTalk()`:
+  - `LISTENING` → `recorder.requestStopEarly()`.
+  - `THINKING` → ignore.
+  - `SPEAKING` → `cancelActiveJobAndPlayback()` then `startListening()` (barge-in).
+  - `IDLE` / `ERROR` → `startListening()`.
+- `startListening()`:
+  - If `!settings.isConfigured` → error state (hint as above, note "").
+  - If RECORD_AUDIO not granted (`ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)`) →
+    phase ERROR, hint `"Microphone permission needed — open Hermes Voice on your phone and allow the microphone."`, note "".
+  - Cancel any active job; clear `replyText`/`actionText`/`note`; phase = LISTENING; launch job in scope:
+    - `val result = recorder.record()`
+    - `NoSpeech` → IDLE, note `"Didn't hear anything — tap Talk and try again."`
+    - `Cancelled` → IDLE, note `""`
+    - `Error(message)` → phase ERROR, note `message`
+    - `Recorded(pcm)` → `phase = THINKING`; encode WAV (`WavEncoder.encode(pcm, VoiceRecorder.SAMPLE_RATE)` on `Dispatchers.Default`),
+      `val transcript = client.transcribe(wav)`. Blank transcript → IDLE + note `"Didn't catch that — try again."`.
+      Else `runAgentTurn(transcript.trim())`.
+  - Catch `CancellationException` → rethrow. Catch other exceptions → phase ERROR with `message ?: "Request failed"`.
+- `runAgentTurn(utterance)`:
+  - `userText = utterance`; phase THINKING; replyText/actionText/note cleared.
+  - `val rawReply = client.runTurn(Prompts.build(utterance))` (default lambdas — ignore deltas/status).
+  - `val parsed = DeviceActionParser.parse(rawReply)`.
+  - Execute actions off the main thread: `withContext(Dispatchers.IO) { parsed.actions.map { deviceActions.execute(it, utterance) } }`;
+    `actionText = results.joinToString(" · ")` (empty when no actions).
+  - `replyText = parsed.text`.
+  - If `parsed.text.isNotBlank()`: phase = SPEAKING; `playTtsSafely(parsed.text)` (always speak in the car,
+    regardless of `settings.speakReplies`). TTS failures are swallowed (text still shown).
+  - phase = IDLE.
+- `playTtsSafely(text)`: `val audio = client.speak(text)`; write bytes to
+  `context.cacheDir/tts_car_<millis>.<audio.extension>` (delete older `tts_car_*` files first, on Dispatchers.IO);
+  play via `MediaPlayer` with the same attributes as `VoiceViewModel`
+  (`USAGE_ASSISTANT` / `CONTENT_TYPE_SPEECH`) and the same suspendCancellableCoroutine pattern
+  (completion/error/cancel all clean up the player and delete the file). Keep an `activePlayer`
+  guarded by a lock so `stopPlayback()` can stop it. Copy the pattern from `VoiceViewModel`
+  rather than changing VoiceViewModel.
+- `newConversation()`: `cancelActive()`; `settings.clearSession()`; clear userText/replyText/actionText;
+  phase IDLE; note `"New conversation"`.
+- `cancelActive()`: cancel active job; `recorder.requestStopEarly()`; `stopPlayback()`; phase IDLE;
+  clear `note`; notify (do not clear userText/replyText — the driver can still read the last exchange).
+- `close()`: `cancelActive()`; `scope.cancel()`.
+- Internal helper `cancelActiveJobAndPlayback()` used by onTalk barge-in: cancels the job and stops playback.
+- No Android `Handler`/`postDelayed`; all state updates happen on the main dispatcher via the scope,
+  and `notify()` calls `onStateChanged` on main.
+
+### `CarTexts` (pure Kotlin, file `app/src/main/java/com/hermesvoice/car/CarTexts.kt`)
+```kotlin
+object CarTexts {
+    fun fit(text: String, max: Int = 80): String
+}
+```
+- Collapse all runs of whitespace (spaces, tabs, newlines) to single spaces and trim.
+- If the result length ≤ max: return as-is.
+- Else: take at most `max - 1` chars (using code points / never splitting a surrogate pair),
+  trimEnd, append `"…"` (U+2026). The returned string's length (UTF-16) must be ≤ max.
+- `max <= 0` → return "".
+- Example: `fit("hello\nworld", 80) == "hello world"`.
+
+### `CarScreenTexts` helper (in the screen file)
+- A small local helper that adds up to two fitted texts to a `Row.Builder`:
+  `fit(text, 78)`; if the fitted text ended with `…` because text was longer, put the remainder
+  (`text` after the consumed chars, trimmed) into the second text (`fit(remainder, 78)`).
+  Simpler acceptable approach: split the whitespace-collapsed text into two chunks of ≤ 78 chars each
+  and add each as a text via `CarTexts.fit` — as long as every `addText` receives ≤ 80 chars
+  and no row has more than 2 texts.
+
+## Strings (res/values/strings.xml)
+Add: `car_app_label` = "Hermes", `car_title` = "Hermes", `car_talk` = "Talk", `car_stop` = "Stop",
+`car_new_chat` = "New chat", status labels (`car_status_ready` "Ready", `car_status_listening`
+"Listening…", `car_status_thinking` "Thinking…", `car_status_speaking` "Speaking…",
+`car_status_not_connected` "Not connected", `car_status_mic_needed` "Microphone permission needed",
+`car_status_error` "Error", `car_row_you` "You", `car_row_hermes` "Hermes", `car_row_done` "Done").
+Other hint/note strings may be built in code.
+
+## Mic (important)
+Do NOT use `CarAudioRecord`. Gearslip's and myCar's template hosts return `null` from
+`IAppHost.openMicrophone`, so the car microphone is not available to Car App Library apps there.
+Use the existing `VoiceRecorder` (phone microphone, 16 kHz, VAD) — the phone is in the car.
+
+### Background microphone rule (added after review)
+Android 11+ gives a background app silence from `AudioRecord` unless a microphone-type foreground
+service is running, and such a service only gets audio if it was started while the app was in the
+foreground. A car app tap cannot grant that. So `CarMicService` (foregroundServiceType
+`microphone`, permission `FOREGROUND_SERVICE_MICROPHONE`) is switched on from the phone UI
+(Settings → **Car mic**), and `CarVoiceController.startListening()` refuses to record (state
+ERROR + hint `Car mic is off — open Hermes Voice on your phone → Settings → turn on Car mic,
+then tap Talk.`) unless `CarMicService.active`.
+
+## Implementation notes (deviations from the first draft of this spec)
+- `Talk`/`Stop` is a **Pane body action** (`Pane.Builder.addAction`), not in the ActionStrip:
+  `PaneTemplate` validates the strip against `ACTIONS_CONSTRAINTS_SIMPLE` (max 1 custom title),
+  so the strip holds only `New chat`.
+- `Action.Builder.setEnabled` is API 5 (`@RequiresCarApi(5)`), guarded by
+  `carContext.carAppApiLevel >= 5`.
+- `HermesCarAppService.createHostValidator()` allowlist format (`[digest,package]`) and both
+  release digests were verified against the 1.8.0 library source and the real release APKs
+  (Gearslip 0.5.4-alpha, myCar 0.8.2-alpha).
+- `CarVoiceController` uses `applicationContext`, a `CoroutineExceptionHandler`, a bounded
+  (400 ms) join of a cancelled job, and `ensureActive()` after the blocking agent turn, so a
+  cancelled turn holds neither "Listening…" nor a stale state update. Car TTS temp files use the
+  `cartts_` prefix so the phone app's `tts_` cleanup cannot delete them.
+
+## Tests
+Add `app/src/test/java/com/hermesvoice/car/CarTextsTest.kt` (JUnit4) covering: short text unchanged,
+whitespace collapsing, truncation with ellipsis and max bound, `max <= 0`, surrogate-pair safety
+(e.g. a string of emoji), empty input.
+
+## Docs
+README.md: add a "Car (Gearslip / myCar / Android Auto)" section: what the tile is; Gearslip launcher
+→ Apps → Hermes; Talk button records with the phone microphone (hosts don't expose the car mic to
+Car App Library apps); requires the same Hermes connection as the phone app; device actions
+(timers, reminders, alarms) execute on the phone; how the host allowlist works (Gearslip + myCar
+release certs; debug builds accept all hosts); version 0.4.0.
+
+## Build & test (must be green)
+```
+export JAVA_HOME=/path/to/jdk-17
+export PATH="$JAVA_HOME/bin:$PATH"
+cd hermes-voice && ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+```
+Report: files added/changed, exact test counts from app/build/test-results/testDebugUnitTest/*.xml,
+APK paths, and anything ambiguous or skipped.

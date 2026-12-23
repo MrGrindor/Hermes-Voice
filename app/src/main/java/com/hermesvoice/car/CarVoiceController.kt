@@ -1,0 +1,418 @@
+package com.hermesvoice.car
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.util.Log
+import androidx.car.app.CarContext
+import androidx.core.content.ContextCompat
+import com.hermesvoice.CarMicService
+import com.hermesvoice.DeviceActionParser
+import com.hermesvoice.DeviceActions
+import com.hermesvoice.HermesClient
+import com.hermesvoice.Prompts
+import com.hermesvoice.RecordingResult
+import com.hermesvoice.SettingsStore
+import com.hermesvoice.VoiceRecorder
+import com.hermesvoice.WavEncoder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import kotlin.coroutines.resume
+
+enum class CarPhase { IDLE, LISTENING, THINKING, SPEAKING, ERROR }
+
+data class CarUiState(
+    val phase: CarPhase = CarPhase.IDLE,
+    val userText: String = "",
+    val replyText: String = "",
+    val actionText: String = "",
+    val note: String = "",
+    val hint: String = "",
+)
+
+class CarVoiceController(context: CarContext) {
+    private val appContext = context.applicationContext
+    private val settings = SettingsStore(appContext)
+    private val client = HermesClient(settings)
+    private val recorder = VoiceRecorder()
+    private val deviceActions = DeviceActions(appContext)
+    private val scope = CoroutineScope(
+        SupervisorJob() +
+            Dispatchers.Main.immediate +
+            CoroutineExceptionHandler { _, e -> Log.w(LOG_TAG, "car voice coroutine failed", e) }
+    )
+
+    var state: CarUiState = CarUiState(
+        phase = CarPhase.IDLE,
+        hint = if (!settings.isConfigured) HINT_NOT_CONNECTED else HINT_READY,
+    )
+        private set
+
+    var onStateChanged: (() -> Unit)? = null
+
+    private var activeJob: Job? = null
+    private var previousJob: Job? = null
+    private val playerLock = Any()
+    private var activePlayer: MediaPlayer? = null
+
+    fun onTalk() {
+        when (state.phase) {
+            CarPhase.LISTENING -> recorder.requestStopEarly()
+            CarPhase.THINKING -> Unit
+            CarPhase.SPEAKING -> {
+                cancelActiveJobAndPlayback()
+                startListening()
+            }
+            CarPhase.IDLE, CarPhase.ERROR -> startListening()
+        }
+    }
+
+    fun startListening() {
+        if (!settings.isConfigured) {
+            cancelActiveJobAndPlayback()
+            updateState {
+                it.copy(
+                    phase = CarPhase.ERROR,
+                    hint = HINT_NOT_CONNECTED,
+                    note = "",
+                )
+            }
+            return
+        }
+
+        val hasMic = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            cancelActiveJobAndPlayback()
+            updateState {
+                it.copy(
+                    phase = CarPhase.ERROR,
+                    hint = HINT_MIC_NEEDED,
+                    note = "",
+                )
+            }
+            return
+        }
+        if (!CarMicService.active) {
+            // Android gives a background app silence from AudioRecord unless the microphone
+            // foreground service is already running (started from the phone while in front).
+            cancelActiveJobAndPlayback()
+            updateState {
+                it.copy(
+                    phase = CarPhase.ERROR,
+                    hint = HINT_CAR_MIC_OFF,
+                    note = "",
+                )
+            }
+            return
+        }
+
+        cancelActiveJobAndPlayback()
+        val jobToJoin = previousJob
+        previousJob = null
+
+        updateState {
+            it.copy(
+                phase = CarPhase.LISTENING,
+                replyText = "",
+                actionText = "",
+                note = "",
+                hint = HINT_READY,
+            )
+        }
+
+        activeJob = scope.launch {
+            // Wait only briefly for a cancelled turn to let go of the microphone; a turn stuck in
+            // a blocking HTTP call must not hold "Listening…" hostage.
+            if (jobToJoin != null) {
+                withTimeoutOrNull(JOIN_TIMEOUT_MS) { jobToJoin.join() }
+            }
+            try {
+                when (val result = recorder.record()) {
+                    is RecordingResult.NoSpeech -> {
+                        updateState {
+                            it.copy(
+                                phase = CarPhase.IDLE,
+                                note = NOTE_NO_SPEECH,
+                            )
+                        }
+                    }
+                    is RecordingResult.Cancelled -> {
+                        updateState {
+                            it.copy(
+                                phase = CarPhase.IDLE,
+                                note = "",
+                            )
+                        }
+                    }
+                    is RecordingResult.Error -> {
+                        updateState {
+                            it.copy(
+                                phase = CarPhase.ERROR,
+                                note = result.message,
+                            )
+                        }
+                    }
+                    is RecordingResult.Recorded -> {
+                        updateState { it.copy(phase = CarPhase.THINKING) }
+                        val wav = withContext(Dispatchers.Default) {
+                            WavEncoder.encode(result.pcm, VoiceRecorder.SAMPLE_RATE)
+                        }
+                        val transcript = client.transcribe(wav)
+                        if (transcript.isBlank()) {
+                            updateState {
+                                it.copy(
+                                    phase = CarPhase.IDLE,
+                                    note = NOTE_DIDNT_CATCH,
+                                )
+                            }
+                        } else {
+                            runAgentTurn(transcript.trim())
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateState {
+                    it.copy(
+                        phase = CarPhase.ERROR,
+                        note = e.message ?: "Request failed",
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun runAgentTurn(utterance: String) {
+        updateState {
+            it.copy(
+                phase = CarPhase.THINKING,
+                userText = utterance,
+                replyText = "",
+                actionText = "",
+                note = "",
+            )
+        }
+
+        val rawReply = client.runTurn(Prompts.build(utterance))
+        currentCoroutineContext().ensureActive()
+        val parsed = DeviceActionParser.parse(rawReply)
+        val results = if (parsed.actions.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                parsed.actions.map { deviceActions.execute(it, utterance) }
+            }
+        } else {
+            emptyList()
+        }
+        val actionSummary = results.joinToString(" · ")
+
+        updateState {
+            it.copy(
+                replyText = parsed.text,
+                actionText = actionSummary,
+            )
+        }
+
+        if (parsed.text.isNotBlank()) {
+            updateState { it.copy(phase = CarPhase.SPEAKING) }
+            playTtsSafely(parsed.text)
+        }
+
+        updateState { it.copy(phase = CarPhase.IDLE) }
+    }
+
+    private suspend fun playTtsSafely(text: String) {
+        val tempFile = try {
+            val audio = client.speak(text)
+            currentCoroutineContext().ensureActive()
+            withContext(Dispatchers.IO) {
+                val cacheDir = appContext.cacheDir
+                cacheDir.listFiles { file -> file.name.startsWith(TTS_FILE_PREFIX) }
+                    ?.forEach { it.delete() }
+                val file = File(cacheDir, "$TTS_FILE_PREFIX${System.currentTimeMillis()}.${audio.extension}")
+                file.writeBytes(audio.bytes)
+                file
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return
+        }
+
+        try {
+            playAudioFile(tempFile)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Swallow playback errors so the text reply remains shown.
+        }
+    }
+
+    private suspend fun playAudioFile(file: File) = suspendCancellableCoroutine<Unit> { cont ->
+        val player = MediaPlayer()
+        synchronized(playerLock) {
+            activePlayer?.let { releaseQuietly(it) }
+            activePlayer = player
+        }
+
+        fun deleteTempFileQuietly() {
+            try {
+                file.delete()
+            } catch (_: Exception) {
+            }
+        }
+
+        fun cleanupAndResume() {
+            synchronized(playerLock) {
+                if (activePlayer === player) {
+                    activePlayer = null
+                }
+            }
+            releaseQuietly(player)
+            deleteTempFileQuietly()
+            if (cont.isActive) {
+                cont.resume(Unit)
+            }
+        }
+
+        cont.invokeOnCancellation {
+            synchronized(playerLock) {
+                if (activePlayer === player) {
+                    activePlayer = null
+                }
+            }
+            releaseQuietly(player)
+            deleteTempFileQuietly()
+        }
+
+        try {
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            player.setDataSource(file.absolutePath)
+            player.setOnCompletionListener { cleanupAndResume() }
+            player.setOnErrorListener { _, _, _ ->
+                cleanupAndResume()
+                true
+            }
+            player.setOnPreparedListener { mp ->
+                if (cont.isActive) {
+                    mp.start()
+                } else {
+                    cleanupAndResume()
+                }
+            }
+            player.prepareAsync()
+        } catch (_: Exception) {
+            cleanupAndResume()
+        }
+    }
+
+    fun newConversation() {
+        cancelActive()
+        settings.clearSession()
+        updateState {
+            it.copy(
+                phase = CarPhase.IDLE,
+                userText = "",
+                replyText = "",
+                actionText = "",
+                note = NOTE_NEW_CONVERSATION,
+                hint = if (!settings.isConfigured) HINT_NOT_CONNECTED else HINT_READY,
+            )
+        }
+    }
+
+    fun cancelActive() {
+        cancelActiveJobAndPlayback()
+        recorder.requestStopEarly()
+        updateState {
+            it.copy(
+                phase = CarPhase.IDLE,
+                note = "",
+            )
+        }
+    }
+
+    fun close() {
+        onStateChanged = null
+        cancelActive()
+        scope.cancel()
+    }
+
+    private fun cancelActiveJobAndPlayback() {
+        val current = activeJob
+        if (current != null) {
+            current.cancel()
+            previousJob = current
+            activeJob = null
+        }
+        stopPlayback()
+    }
+
+    private fun stopPlayback() {
+        val toRelease = synchronized(playerLock) {
+            val current = activePlayer
+            activePlayer = null
+            current
+        }
+        toRelease?.let { releaseQuietly(it) }
+    }
+
+    private fun releaseQuietly(player: MediaPlayer) {
+        try {
+            if (player.isPlaying) {
+                player.stop()
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            player.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun updateState(transform: (CarUiState) -> CarUiState) {
+        state = transform(state)
+        notifyStateChanged()
+    }
+
+    private fun notifyStateChanged() {
+        onStateChanged?.invoke()
+    }
+
+    companion object {
+        private const val LOG_TAG = "HermesVoice"
+        private const val JOIN_TIMEOUT_MS = 400L
+        private const val TTS_FILE_PREFIX = "cartts_"
+        const val HINT_NOT_CONNECTED =
+            "Not connected — open Hermes Voice on your phone → Settings → Connect, then reopen Hermes."
+        const val HINT_READY = "Tap Talk and ask Hermes."
+        const val HINT_MIC_NEEDED =
+            "Microphone permission needed — open Hermes Voice on your phone and allow the microphone."
+        const val HINT_CAR_MIC_OFF =
+            "Car mic is off — open Hermes Voice on your phone → Settings → turn on Car mic, then tap Talk."
+        private const val NOTE_NO_SPEECH = "Didn't hear anything — tap Talk and try again."
+        private const val NOTE_DIDNT_CATCH = "Didn't catch that — try again."
+        private const val NOTE_NEW_CONVERSATION = "New conversation"
+    }
+}
