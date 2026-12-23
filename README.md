@@ -138,6 +138,10 @@ to Hermes from the car screen.
 - **Connection & replies**: reuses the phone app's Hermes connection (same OAuth tokens and session). Connect
   once in **Hermes Voice → Settings → Connect** on the phone and grant Microphone permission there first.
   Replies are always read aloud in the car.
+- **Car audio**: hosts like AARE (without root/Shizuku) and Gearslip copy the phone's **media** audio to the
+  car, so the reply plays as media speech (it ducks music while speaking and follows the car's media volume).
+  If the reply is silent, check that the host's car audio is set up (AARE → **Car audio**: screen-capture
+  consent or Shizuku/root). Failures are logged under the `HermesVoice` log tag.
 - **Look & live captions (v0.4.3)**: on car API 7+ the screen has a header with the app icon, and
   Talk/Stop/New chat have their own icons (Stop turns red while listening). While Hermes speaks the reply,
   the Hermes row shows the words as they are spoken (word-by-word captions synced to the TTS audio,

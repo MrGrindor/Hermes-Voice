@@ -2,7 +2,10 @@ package com.hermesvoice.car
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
@@ -77,6 +80,10 @@ class CarVoiceController(context: CarContext) {
     private var previousJob: Job? = null
     private val playerLock = Any()
     private var activePlayer: MediaPlayer? = null
+    private var activeFocus: AudioFocusRequest? = null
+    private val audioManager: AudioManager? by lazy {
+        appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     private var captionTicker: Runnable? = null
 
@@ -274,7 +281,9 @@ class CarVoiceController(context: CarContext) {
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            // The reply text stays on screen; say why it is silent. Never the reply text or tokens.
+            Log.w(LOG_TAG, "car TTS fetch failed: ${describe(e)}")
             return
         }
 
@@ -282,8 +291,9 @@ class CarVoiceController(context: CarContext) {
             playAudioFile(tempFile, text)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            // Swallow playback errors so the text reply remains shown.
+        } catch (e: Exception) {
+            // The text reply remains shown.
+            Log.w(LOG_TAG, "car TTS playback failed: ${describe(e)}")
         }
     }
 
@@ -300,11 +310,16 @@ class CarVoiceController(context: CarContext) {
 
         fun releaseOwned() {
             stopCaptionTicker()
-            synchronized(playerLock) {
+            val owned = synchronized(playerLock) {
                 if (activePlayer === player) {
                     activePlayer = null
+                    true
+                } else {
+                    false
                 }
             }
+            // A newer reply's player (and focus) is not ours to give back.
+            if (owned) abandonPlaybackFocus()
             releaseQuietly(player)
             try {
                 file.delete()
@@ -322,29 +337,67 @@ class CarVoiceController(context: CarContext) {
         cont.invokeOnCancellation { releaseOwned() }
 
         try {
-            player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
+            player.setAudioAttributes(TTS_ATTRIBUTES)
             player.setDataSource(file.absolutePath)
-            player.setOnCompletionListener { finish() }
-            player.setOnErrorListener { _, _, _ ->
+            player.setOnCompletionListener {
+                Log.i(LOG_TAG, "car TTS playback ended")
+                finish()
+            }
+            player.setOnErrorListener { _, what, extra ->
+                Log.w(LOG_TAG, "car TTS MediaPlayer error what=$what extra=$extra")
                 finish()
                 true
             }
             player.setOnPreparedListener { mp ->
                 if (cont.isActive) {
+                    requestPlaybackFocus()
                     mp.start()
+                    Log.i(LOG_TAG, "car TTS playback started (${mp.duration} ms)")
                     startCaptionTicker(mp, text)
                 } else {
                     finish()
                 }
             }
             player.prepareAsync()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "car TTS prepare failed: ${describe(e)}")
             finish()
+        }
+    }
+
+    /**
+     * Transient, may-duck focus for the reply: the car's music (captured from the phone by the
+     * host) ducks while Hermes speaks. Given back by [abandonPlaybackFocus] on every exit path.
+     */
+    private fun requestPlaybackFocus() {
+        val am = audioManager ?: return
+        abandonPlaybackFocus()
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(TTS_ATTRIBUTES)
+            .build()
+        val granted = try {
+            am.requestAudioFocus(request)
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "car TTS audio focus request failed: ${describe(e)}")
+            return
+        }
+        // Held even when not granted (abandoning an ungranted request is harmless); the reply
+        // still plays, just without ducking.
+        synchronized(playerLock) { activeFocus = request }
+        if (granted != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            Log.w(LOG_TAG, "car TTS audio focus not granted ($granted); playing without ducking")
+        }
+    }
+
+    private fun abandonPlaybackFocus() {
+        val request = synchronized(playerLock) {
+            val current = activeFocus
+            activeFocus = null
+            current
+        } ?: return
+        try {
+            audioManager?.abandonAudioFocusRequest(request)
+        } catch (_: Exception) {
         }
     }
 
@@ -425,6 +478,7 @@ class CarVoiceController(context: CarContext) {
             activePlayer = null
             current
         }
+        abandonPlaybackFocus()
         toRelease?.let { releaseQuietly(it) }
     }
 
@@ -452,6 +506,23 @@ class CarVoiceController(context: CarContext) {
 
     companion object {
         private const val LOG_TAG = "HermesVoice"
+
+        /**
+         * The reply plays as media speech, not USAGE_ASSISTANT: Car App Library hosts without
+         * root/Shizuku (AARE's screen-capture method, Gearslip) copy the phone's audio to the car
+         * with playback capture matching only MEDIA/GAME/UNKNOWN usages, so assistant-usage audio
+         * never reaches the car. See docs/SPEC-car.md, "Car audio routing".
+         */
+        private val TTS_ATTRIBUTES: AudioAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+
+        /** Exception type and (server-side) message for the log, kept to one short line. */
+        private fun describe(e: Throwable): String {
+            val message = e.message?.replace('\n', ' ')?.take(160)
+            return if (message.isNullOrBlank()) e.javaClass.simpleName else "${e.javaClass.simpleName}: $message"
+        }
         private const val JOIN_TIMEOUT_MS = 400L
         private const val TTS_FILE_PREFIX = "cartts_"
         private const val CAPTION_TICK_MS = 250L

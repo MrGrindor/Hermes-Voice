@@ -154,12 +154,13 @@ data class CarUiState(
     `actionText = results.joinToString(" · ")` (empty when no actions).
   - `replyText = parsed.text`.
   - If `parsed.text.isNotBlank()`: phase = SPEAKING; `playTtsSafely(parsed.text)` (always speak in the car,
-    regardless of `settings.speakReplies`). TTS failures are swallowed (text still shown).
+    regardless of `settings.speakReplies`). TTS failures do not fail the turn (text still shown) but
+    are logged as one `Log.w("HermesVoice", …)` line (see "Car audio routing").
   - phase = IDLE.
 - `playTtsSafely(text)`: `val audio = client.speak(text)`; write bytes to
   `context.cacheDir/tts_car_<millis>.<audio.extension>` (delete older `tts_car_*` files first, on Dispatchers.IO);
-  play via `MediaPlayer` with the same attributes as `VoiceViewModel`
-  (`USAGE_ASSISTANT` / `CONTENT_TYPE_SPEECH`) and the same suspendCancellableCoroutine pattern
+  play via `MediaPlayer` with `USAGE_MEDIA` / `CONTENT_TYPE_SPEECH` (changed from `USAGE_ASSISTANT`
+  in the car-audio fix, see "Car audio routing") and the same suspendCancellableCoroutine pattern
   (completion/error/cancel all clean up the player and delete the file). Keep an `activePlayer`
   guarded by a lock so `stopPlayback()` can stop it. Copy the pattern from `VoiceViewModel`
   rather than changing VoiceViewModel.
@@ -311,3 +312,44 @@ of them can be installed on a phone at a time (INSTALL_FAILED_DUPLICATE_PERMISSI
   listening (pane body actions allow a background colour). No leading row images (height on 800x480).
 - Verified in AARE 1.6.0 preview on a test phone: header + app icon + one New chat + red Stop.
   Caption timing on a real host (250 ms refresh) and 800x480 height across hosts still need a car test.
+
+## Car audio routing (car TTS fix)
+
+Symptom (real car via a Car App Library host on GrapheneOS): the whole flow worked on screen,
+but the spoken reply was silent.
+
+**Why.** A Car App Library app cannot hand audio to the host — the library (1.8.0) has only an
+input path (`CarAudioRecord`), no output API. The app just plays on the phone, and the host copies
+the phone's audio to the car:
+- **AARE** (1.6.0) without root/Shizuku/Magisk can only use *Screen-capture permission*
+  (`PlaybackCaptureSource`, `audio/PcmSources.kt`), whose `AudioPlaybackCaptureConfiguration` matches
+  `CaptureMethods.MEDIA_USAGES` = MEDIA, GAME, UNKNOWN only. `USAGE_ASSISTANT` is in `GUIDANCE_USAGES`,
+  and `CaptureOrder.plan()` skips the guidance channel for every non-audio-policy method. AARE's
+  `PhoneMute` also sets the phone's music volume to 0 while the car plays (assistant audio normally
+  follows that volume on phones), so the old reply was very likely silent on the phone as well.
+- **Gearslip** captures with `MediaProjection` playback capture matching MEDIA, GAME, UNKNOWN
+  (`audio/AudioCaptureService.kt`); its Shizuku audio policy takes only navigation guidance.
+
+So the reply now plays as **`USAGE_MEDIA` + `CONTENT_TYPE_SPEECH`**: every host captures it
+(unprivileged: the one mixed stream; with an audio policy: the car's media channel), and AARE's
+`PhoneMute` keeps the phone's own copy muted. We don't call `setAllowedCapturePolicy`: with targetSdk 35
+and no `android:allowAudioPlaybackCapture="false"` in the manifest the default is already
+`ALLOW_CAPTURE_BY_ALL` (AARE's `PhoneMute.blocksCapture` checks for exactly that).
+
+While the reply plays, `CarVoiceController` holds `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK` (same
+attributes), so the music the host is copying ducks. Focus is requested when the player starts and
+given back on completion, error, prepare failure, cancellation/barge-in and `stopPlayback()`.
+`CarMicRecorder`'s transient-exclusive recording focus is unchanged; it is always given back in its
+`finally`, before transcription. The phone app (`VoiceViewModel`) keeps `USAGE_ASSISTANT`: AARE opens
+an assistant that has a car app (Hermes does) as that car app (`CarRuntime` →
+`ACTION_VOICE_COMMAND`), never as the phone assistant session, so the phone path does not play in the car.
+
+Silent failures are now logged (tag `HermesVoice`, no reply text or tokens): TTS fetch failure
+(exception type + server message / HTTP code), MediaPlayer error (`what`, `extra`), prepare failure,
+focus not granted, plus one line each when playback starts (duration) and ends.
+
+**What to check in the car (AARE):** AARE → Car audio is set up (a method is available: the
+screen-capture consent was given, or Shizuku/root); the car's media source is AARE's audio while
+driving; the reply follows the car's **media** volume, not the navigation volume. With Gearslip:
+its audio capture (screen-capture consent) is running. `adb logcat -s HermesVoice` shows why a
+reply was silent if it still is.
