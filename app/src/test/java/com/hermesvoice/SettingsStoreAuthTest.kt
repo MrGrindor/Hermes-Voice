@@ -2,6 +2,7 @@ package com.hermesvoice
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -52,6 +53,16 @@ class SettingsStoreAuthTest {
     }
 
     @Test
+    fun aServerChangeOnlyNeedsConfirmingWhenItEndsASignIn() {
+        settings.changeServer("https://a.example")
+        assertFalse(settings.changingServerSignsOut("https://b.example"))
+        signIn()
+        assertFalse(settings.changingServerSignsOut(" https://a.example/ "))
+        assertTrue(settings.changingServerSignsOut("https://b.example"))
+        assertTrue(settings.changingServerSignsOut(""))
+    }
+
+    @Test
     fun onlyADifferentServerSignsOut() {
         signIn()
         settings.changeServer("https://a.example/")
@@ -66,5 +77,85 @@ class SettingsStoreAuthTest {
     @Test
     fun snapshotsDoNotPrintTokens() {
         assertFalse("access" in tokens.toString() || "refresh" in tokens.toString())
+    }
+
+    @Test
+    fun authGenerationBumpsOnSignOutServerChangeAndNewSignInButNotTokenRefresh() {
+        signIn()
+        val g0 = settings.authGeneration()
+
+        // Token refresh must not bump auth generation.
+        assertTrue(settings.saveTokens(tokens.copy(accessToken = "refreshed")) { true })
+        assertEquals(g0, settings.authGeneration())
+
+        // Guarded clearAuth that does not match must not bump.
+        assertFalse(settings.clearAuth { false })
+        assertEquals(g0, settings.authGeneration())
+
+        // Same server does not sign out or bump.
+        settings.changeServer("https://a.example/")
+        assertEquals(g0, settings.authGeneration())
+
+        // Sign-out bumps.
+        settings.clearAuth()
+        val g1 = settings.authGeneration()
+        assertTrue(g1 > g0)
+
+        // New sign-in bumps (and another SettingsStore instance sees the same generation).
+        val otherStore = SettingsStore(prefs)
+        settings.noteNewSignIn()
+        val g2 = settings.authGeneration()
+        assertTrue(g2 > g1)
+        assertEquals(g2, otherStore.authGeneration())
+
+        // Switching to a different server bumps.
+        settings.changeServer("https://b.example")
+        val g3 = settings.authGeneration()
+        assertTrue(g3 > g2)
+    }
+
+    @Test
+    fun compareAndSetSessionOnlyUpdatesWhenStoredValueMatchesExpected() {
+        settings.sessionId = "s1"
+        assertFalse(settings.compareAndSetSession("other", "s2"))
+        assertEquals("s1", settings.sessionId)
+
+        assertTrue(settings.compareAndSetSession("s1", "s2"))
+        assertEquals("s2", settings.sessionId)
+
+        settings.clearSession()
+        assertFalse(settings.compareAndSetSession("s2", "s3"))
+        assertEquals("", settings.sessionId)
+    }
+
+    @Test
+    fun sessionGenerationBumpsWhenTheConversationChanges() {
+        signIn()
+        var last = settings.sessionGeneration()
+        fun assertBumped(expected: Boolean, what: String) {
+            val now = settings.sessionGeneration()
+            if (expected) assertNotEquals(what, last, now) else assertEquals(what, last, now)
+            last = now
+        }
+
+        settings.sessionId
+        settings.auth()
+        assertBumped(false, "reads")
+        assertFalse(settings.compareAndSetSession("other", "s2"))
+        assertBumped(false, "failed compare-and-set")
+        assertTrue(settings.compareAndSetSession("s1", "s1"))
+        assertBumped(false, "compare-and-set to the same id")
+        assertTrue(settings.compareAndSetSession("s1", "s2"))
+        assertBumped(true, "compare-and-set")
+        settings.clearSession()
+        assertBumped(true, "clear")
+        // A first turn may be about to store its id, so this has to be noticeable too.
+        settings.clearSession()
+        assertBumped(true, "clear without a stored id")
+        assertTrue(settings.saveTokens(tokens.copy(accessToken = "refreshed")) { true })
+        assertBumped(false, "token refresh")
+        settings.clearAuth()
+        assertBumped(true, "sign-out")
+        assertEquals(last, SettingsStore(prefs).sessionGeneration())
     }
 }

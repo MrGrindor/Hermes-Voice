@@ -1,7 +1,9 @@
 package com.hermesvoice
 
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class GatewayTurnTest {
@@ -62,5 +64,44 @@ class GatewayTurnTest {
         assertEquals("", json.optRawString("missing"))
         assertEquals("x", json.optNonNullString("b"))
         assertEquals("  x ", json.optRawString("b"))
+    }
+
+    private fun params(type: String, payload: String) =
+        JSONObject().put("type", type).put("payload", JSONObject(payload))
+
+    @Test
+    fun nullDeltaSeparatesSegments() {
+        val text = StreamedText()
+        val turn = GatewayTurn(text) {}
+        turn.submitting("s1")
+        turn.admitted(JSONObject())
+        for (payload in listOf("""{"text":"new"}""", """{"text":null}""", "{}", """{"text":""}""", """{"text":"text"}""")) {
+            turn.onEvent(params("message.delta", payload))
+        }
+        assertEquals("new text", text.toString())
+        turn.onEvent(params("message.delta", """{"text":"!"}"""))
+        turn.onEvent(params("message.delta", "{}"))
+        turn.onEvent(params("message.delta", """{"text":"?"}"""))
+        assertEquals("a missing text is no boundary", "new text!?", text.toString())
+    }
+
+    @Test
+    fun onlyTheNewestHeldEventsAreKept() = runBlocking {
+        val text = StreamedText()
+        val turn = GatewayTurn(text) {}
+        turn.submitting("s1")
+        repeat(GatewayTurn.MAX_HELD_EVENTS + 50) { turn.onEvent(params("message.delta", """{"text":"$it,"}""")) }
+        turn.onEvent(params("message.complete", """{"text":"answer"}"""))
+        turn.admitted(JSONObject())
+        assertEquals("answer", turn.awaitReply())
+        val kept = text.toString().trimEnd(',').split(',').map { it.toInt() }
+        assertEquals((51 until GatewayTurn.MAX_HELD_EVENTS + 50).toList(), kept)
+    }
+
+    @Test
+    fun deeplyNestedJsonIsInvalidInsteadOfACrash() {
+        val depth = 200_000
+        assertNull(parseJsonOrNull("{\"a\":".repeat(depth) + "1" + "}".repeat(depth)))
+        assertNull(parseJsonOrNull("{\"a\":" + "[".repeat(depth)))
     }
 }

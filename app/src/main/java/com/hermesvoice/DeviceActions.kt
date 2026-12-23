@@ -2,12 +2,18 @@ package com.hermesvoice
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.Uri
+import android.provider.AlarmClock
 import android.provider.ContactsContract
+import android.provider.Settings
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.net.URLEncoder
 import java.time.Instant
 import java.time.LocalDate
@@ -102,6 +108,15 @@ internal object ReminderTime {
     }
 }
 
+/** Runs [actions] one after the other; once the turn is cancelled the remaining ones do not run. */
+internal suspend fun executeInOrder(
+    actions: List<DeviceAction>,
+    execute: (DeviceAction) -> ActionResult,
+): List<ActionResult> = actions.map { action ->
+    currentCoroutineContext().ensureActive()
+    execute(action)
+}
+
 /**
  * Executes parsed [DeviceAction]s. Every action validates its arguments and returns a short
  * result chip for the UI; nothing throws to the caller.
@@ -109,8 +124,13 @@ internal object ReminderTime {
 class DeviceActions(context: Context) {
     private val appContext = context.applicationContext
 
+    /** [execute]s all [actions] in order; cancelling the caller skips the ones not started yet. */
+    suspend fun executeAll(actions: List<DeviceAction>, userText: String): List<ActionResult> =
+        executeInOrder(actions) { execute(it, userText) }
+
     /** [userText] is what the user actually said; it gates destructive actions. */
     fun execute(action: DeviceAction, userText: String): ActionResult {
+        val shownType = Reminders.clampText(action.type)
         return try {
             when (action.type) {
                 "set_timer" -> setTimer(action)
@@ -121,12 +141,12 @@ class DeviceActions(context: Context) {
                 "web_search" -> webSearch(action)
                 "call" -> callTarget(action)
                 "flashlight" -> flashlight(action)
-                else -> notDone("Unsupported: ${action.type}")
+                else -> notDone("Unsupported: $shownType")
             }
         } catch (_: ActivityNotFoundException) {
-            notDone("No app found for ${action.type}")
+            notDone("No app found for $shownType")
         } catch (_: Exception) {
-            notDone("Couldn't run ${action.type}")
+            notDone("Couldn't run $shownType")
         }
     }
 
@@ -137,15 +157,19 @@ class DeviceActions(context: Context) {
         val seconds = action.intArg("seconds") ?: return notDone("Unsupported: set_timer")
         if (seconds !in 1..86400) return notDone("Unsupported: set_timer")
         val label = clockLabel(action)
-        return setClock(
-            ClockEntry(
-                id = Reminders.newId(),
-                kind = ClockKind.TIMER,
-                label = label,
-                triggerAt = ClockTime.timerTrigger(System.currentTimeMillis(), seconds),
-            ),
-            set = ClockTexts.timerSet(label, seconds),
-        )
+        val intent = clockIntent(AlarmClock.ACTION_SET_TIMER, label)
+            .putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+        return setInClockApp(intent, set = ClockTexts.timerSet(label, seconds)) { set ->
+            setClock(
+                ClockEntry(
+                    id = Reminders.newId(),
+                    kind = ClockKind.TIMER,
+                    label = label,
+                    triggerAt = ClockTime.timerTrigger(System.currentTimeMillis(), seconds),
+                ),
+                set,
+            )
+        }
     }
 
     private fun setAlarm(action: DeviceAction): ActionResult {
@@ -153,21 +177,63 @@ class DeviceActions(context: Context) {
         val minute = action.intArg("minute") ?: return notDone("Unsupported: set_alarm")
         if (hour !in 0..23 || minute !in 0..59) return notDone("Unsupported: set_alarm")
         val label = clockLabel(action)
-        return setClock(
-            ClockEntry(
-                id = Reminders.newId(),
-                kind = ClockKind.ALARM,
-                label = label,
-                triggerAt = ClockTime.nextAlarm(System.currentTimeMillis(), hour, minute),
-            ),
-            set = ClockTexts.alarmSet(label, hour, minute),
+        val intent = clockIntent(AlarmClock.ACTION_SET_ALARM, label)
+            .putExtra(AlarmClock.EXTRA_HOUR, hour)
+            .putExtra(AlarmClock.EXTRA_MINUTES, minute)
+        return setInClockApp(intent, set = ClockTexts.alarmSet(label, hour, minute)) { set ->
+            setClock(
+                ClockEntry(
+                    id = Reminders.newId(),
+                    kind = ClockKind.ALARM,
+                    label = label,
+                    triggerAt = ClockTime.nextAlarm(System.currentTimeMillis(), hour, minute),
+                ),
+                set,
+            )
+        }
+    }
+
+    private fun clockIntent(action: String, label: String?): Intent =
+        Intent(action).apply {
+            if (label != null) putExtra(AlarmClock.EXTRA_MESSAGE, label)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+    /** Sets it in the system Clock app, or with [inApp] when that is not allowed or not possible. */
+    private fun setInClockApp(intent: Intent, set: String, inApp: (String) -> ActionResult): ActionResult {
+        val allowed = clockLaunchAllowed(
+            visible = AppVisibility.visible,
+            canDrawOverlays = Settings.canDrawOverlays(appContext),
         )
+        if (!allowed) return inApp(set).let { it.copy(text = it.text + CLOCK_APP_HINT) }
+        return if (launchClock(intent)) done(set) else inApp(set)
+    }
+
+    /**
+     * False when there is no Clock app to handle [intent], only a choice of several (Android would
+     * open its chooser and set nothing), or the app refused the launch.
+     */
+    private fun launchClock(intent: Intent): Boolean {
+        val handler = appContext.packageManager
+            .resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            ?.activityInfo
+        if (handler == null || isChooserPackage(handler.packageName)) return false
+        intent.setComponent(ComponentName(handler.packageName, handler.name))
+        return try {
+            appContext.startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
     }
 
     private fun clockLabel(action: DeviceAction): String? =
         action.stringArg("label")?.let { Reminders.clampText(it) }?.takeIf { it.isNotEmpty() }
 
-    /** Schedules [entry]; [set] is only reported once that succeeded. */
+    /** Schedules [entry] in the app itself; [set] is only reported once that succeeded. */
     private fun setClock(entry: ClockEntry, set: String): ActionResult =
         when (ClockAlarms.schedule(appContext, entry)) {
             ClockStore.Added.OK ->
@@ -189,7 +255,13 @@ class DeviceActions(context: Context) {
 
         val id = Reminders.newId()
         if (!Reminders.schedule(appContext, id, text, triggerAt)) {
-            return notDone("Too many reminders — clear some first")
+            return notDone(
+                if (Reminders.isFull(appContext)) {
+                    "Too many reminders — clear some first"
+                } else {
+                    "Couldn't set the reminder"
+                },
+            )
         }
 
         val zone = ZoneId.systemDefault()
@@ -201,11 +273,7 @@ class DeviceActions(context: Context) {
             DateTimeFormatter.ofPattern("MMM d, HH:mm", Locale.getDefault())
         }
         val baseResult = "Reminder set · $text · ${zdt.format(formatter)}"
-        return if (Reminders.canPostNotifications(appContext)) {
-            done(baseResult)
-        } else {
-            notDone("$baseResult · notifications off")
-        }
+        return reminderSetResult(baseResult, canShow = Reminders.canPostNotifications(appContext))
     }
 
     /** Only runs when the user's own words ask to cancel (not just the model's reply). */
@@ -217,8 +285,12 @@ class DeviceActions(context: Context) {
         return done("Cleared $count reminders")
     }
 
+    /** A text argument, bounded like reminder texts: it ends up in intents, notifications and chips. */
+    private fun clampedArg(action: DeviceAction, key: String): String =
+        action.stringArg(key)?.let { Reminders.clampText(it) }.orEmpty()
+
     private fun openApp(action: DeviceAction): ActionResult {
-        val name = action.stringArg("name")?.trim().orEmpty()
+        val name = clampedArg(action, "name")
         if (name.isEmpty()) return notDone("Unsupported: open_app")
 
         val pm = appContext.packageManager
@@ -256,7 +328,7 @@ class DeviceActions(context: Context) {
     }
 
     private fun webSearch(action: DeviceAction): ActionResult {
-        val query = action.stringArg("query")?.trim().orEmpty()
+        val query = clampedArg(action, "query")
         if (query.isEmpty()) return notDone("Unsupported: web_search")
 
         val encoded = URLEncoder.encode(query, "UTF-8")
@@ -272,7 +344,7 @@ class DeviceActions(context: Context) {
     }
 
     private fun callTarget(action: DeviceAction): ActionResult {
-        val target = action.stringArg("target")?.trim().orEmpty()
+        val target = clampedArg(action, "target")
         if (target.isEmpty()) return notDone("Unsupported: call")
 
         val number = if (looksLikePhoneNumber(target)) {
@@ -342,6 +414,8 @@ class DeviceActions(context: Context) {
 
     companion object {
         private val PHONE_PATTERN = Regex("^[+0-9\\s\\-()]+$")
+
+        private const val CLOCK_APP_HINT = " · allow \"Display over other apps\" to use Clock"
 
         /** More than one row only because a row's number may be blank. */
         private const val CONTACT_ROWS_MAX = 10

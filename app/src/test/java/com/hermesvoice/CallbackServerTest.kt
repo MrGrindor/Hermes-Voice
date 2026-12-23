@@ -205,6 +205,55 @@ class CallbackServerTest {
     }
 
     @Test
+    fun excessConnectionsAreDroppedAndALaterCallbackStillCompletes() = runBlocking {
+        val server = CallbackServer()
+        val port = server.start()
+        val idle = ArrayList<Socket>()
+        try {
+            val callbackDeferred = async(Dispatchers.IO) {
+                server.awaitCallback(timeoutMs = 20_000L, expectedState = "s")
+            }
+            withContext(Dispatchers.IO) {
+                // Idle clients hold every worker (for up to 3 s), so what follows is excess.
+                repeat(8) { idle.add(Socket("127.0.0.1", port)) }
+                var dropped = 0
+                repeat(300) {
+                    Socket("127.0.0.1", port).use { socket ->
+                        socket.soTimeout = 5_000
+                        val closed = try {
+                            socket.getInputStream().read() == -1
+                        } catch (_: java.net.SocketException) {
+                            true
+                        }
+                        if (closed) dropped++
+                    }
+                }
+                assertEquals(300, dropped)
+            }
+            assertFalse("Excess connections must not end the sign-in", callbackDeferred.isCompleted)
+
+            idle.forEach { it.close() }
+            // The workers notice the closed clients within moments; until then we are excess too.
+            var status = 0
+            repeat(50) {
+                if (status != 200) {
+                    status = try {
+                        withContext(Dispatchers.IO) { httpGet("http://127.0.0.1:$port/callback?code=c&state=s").first }
+                    } catch (_: java.io.IOException) {
+                        delay(50L)
+                        0
+                    }
+                }
+            }
+            assertEquals(200, status)
+            assertEquals("c", callbackDeferred.await().code)
+        } finally {
+            idle.forEach { it.close() }
+            server.close()
+        }
+    }
+
+    @Test
     fun throwsAuthTimeoutExceptionWhenNoCallbackArrives() = runBlocking {
         val server = CallbackServer()
         server.start()

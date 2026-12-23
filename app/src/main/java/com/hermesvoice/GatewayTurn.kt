@@ -64,7 +64,7 @@ internal class GatewayTurn(
     private var sessionId = ""
     private var admissionId = ""
     private var generation: Long? = null
-    private val heldEvents = ArrayList<JSONObject>()
+    private val heldEvents = ArrayDeque<JSONObject>()
     private val reply = CompletableDeferred<String>()
 
     val isFinished: Boolean get() = reply.isCompleted
@@ -76,10 +76,11 @@ internal class GatewayTurn(
         reply.completeExceptionally(error)
     }
 
-    /** Call right before `prompt.submit` is sent. */
+    /** Call right before `prompt.submit` is sent, also when it is sent again after a refusal. */
     fun submitting(sessionId: String) = synchronized(lock) {
         this.sessionId = sessionId
         stage = Stage.AwaitingAdmission
+        heldEvents.clear() // from before a refused attempt, so not ours
     }
 
     /** The successful `prompt.submit` result: adopts our ids and replays the held events. */
@@ -97,7 +98,10 @@ internal class GatewayTurn(
         if (params.optNonNullString("type") !in TURN_EVENTS) return@synchronized
         when (stage) {
             Stage.NotSubmitted -> Unit // an earlier turn of this session
-            Stage.AwaitingAdmission -> heldEvents.add(params)
+            Stage.AwaitingAdmission -> {
+                if (heldEvents.size >= MAX_HELD_EVENTS) heldEvents.removeFirst()
+                heldEvents.addLast(params)
+            }
             Stage.Admitted -> handle(params)
         }
     }
@@ -122,7 +126,13 @@ internal class GatewayTurn(
         val payload = params.optJSONObject("payload") ?: JSONObject()
         if (!isOurs(params, payload)) return
         when (val type = params.optNonNullString("type")) {
-            "message.delta" -> streamedText.append(payload.optRawString("text"))
+            "message.delta" ->
+                // The gateway marks the end of a text segment with an explicit null.
+                if (payload.has("text") && payload.isNull("text")) {
+                    streamedText.segmentBreak()
+                } else {
+                    streamedText.append(payload.optRawString("text"))
+                }
             "message.complete" -> when (val result = parseCompletion(payload, streamedText.toString())) {
                 is TurnResult.Reply -> reply.complete(result.text)
                 is TurnResult.Failed -> fail(HermesException(result.message))
@@ -159,9 +169,12 @@ internal class GatewayTurn(
             null
         }
 
-    private companion object {
+    companion object {
+        /** Beyond this the oldest events before the admission are dropped. */
+        const val MAX_HELD_EVENTS = 256
+
         /** `message.start` carries no text but is the first event to name the execution generation. */
-        val TURN_EVENTS = setOf(
+        private val TURN_EVENTS = setOf(
             "message.start",
             "message.delta",
             "message.complete",

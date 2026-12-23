@@ -18,14 +18,21 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
   (`session.create` / `session.resume` → `prompt.submit` → `message.delta` / `message.complete`), so the
   assistant has your agent's memory, skills, tools and session history. A `hermes-voice` conversation persists
   across turns (shared with Hermes Desktop/Webapp).
-- **Voice out**: `/api/audio/speak` (gateway TTS) played with `MediaPlayer`. Can be turned off in Settings.
+- **Voice out** (gateway TTS; can be turned off in Settings):
+  - Spoken turns on the phone are read aloud **while the reply is still being written**: the `message.delta` text,
+    with action and code blocks filtered out (`SpeakableText`), goes over the WebSocket `/api/audio/speak-stream`,
+    and the PCM that comes back plays through `AudioTrack`.
+  - `POST /api/audio/speak` + `MediaPlayer` (one clip per reply) is the fallback when the stream cannot be opened or
+    ends without any audio. Typed turns and the car always use it.
+  - Tapping the mic while Hermes speaks stops the speech and starts listening. If the stream breaks off after part of
+    the reply was heard, the card says "Speech was interrupted" and does not start over; the text stays.
 - **Phone actions**: Hermes emits a fenced ```` ```hermes-device ```` JSON block; the app parses and executes it
-  natively. A system prompt hint in every turn tells the agent which actions exist and to keep replies short.
+  natively. A prompt hint in every turn tells the agent which actions exist and to keep replies short.
 
 | Action | Example utterance | What happens |
 |---|---|---|
-| `set_timer` | "Set a timer for 5 minutes for pasta" | In-app timer (since v0.5.2): countdown notification with Cancel, rings with the alarm sound until stopped (10 min at most) |
-| `set_alarm` | "Set an alarm for 7:30" | In-app alarm (since v0.5.2) at the next 7:30, via `AlarmManager.setAlarmClock`; rings like a timer |
+| `set_timer` | "Set a timer for 5 minutes for pasta" | Set in the system Clock app; in-app timer as the fallback (see below) |
+| `set_alarm` | "Set an alarm for 7:30" | Set in the system Clock app; in-app alarm at the next 7:30 as the fallback |
 | `set_reminder` | "Remind me in 20 minutes to check the oven" | In-app `AlarmManager` (exact, Doze-safe) → high-priority notification |
 | `cancel_reminders` | "Cancel all my reminders" | Clears pending in-app reminders |
 | `open_app` | "Open Spotify" | Launches the matching launcher activity |
@@ -33,11 +40,24 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
 | `call` | "Call 555-1234" / "Call Mom" | Opens the dialer (`ACTION_DIAL`). Contact names need Contacts permission |
 | `flashlight` | "Turn on the flashlight" | `CameraManager.setTorchMode` |
 
-Timers and alarms no longer use the system Clock app: it can only be reached by launching an activity, which
-Android silently blocks while Hermes Voice is in the background (e.g. a request from the car screen). For the same
-reason `open_app`, `web_search` and `call` launch directly only while Hermes Voice is on the phone's screen;
-otherwise they post a notification to tap and say so ("Open the phone and tap the notification to open Spotify").
-Timers, alarms, reminders and these taps all need the **Notifications** permission.
+**Timers and alarms** go to the system Clock app first. Hermes Voice keeps its own timer or alarm instead when
+
+- the Clock app may not be launched: Android silently blocks launching another app while Hermes Voice is in the
+  background, e.g. for a request from the car screen. **Settings → Timers in Clock app** shows whether "Display over
+  other apps" is granted to Hermes Voice, which lifts that block, and has a button to allow it. Without it the result
+  says `allow "Display over other apps" to use Clock`; or
+- no single app handles the request: there is no Clock app, or there are several and no default (Android would only
+  open its chooser).
+
+An in-app timer shows a countdown notification with Cancel; in-app timers and alarms ring with the alarm sound until
+stopped (10 min at most). In-app timers follow the phone's wall clock, so changing the phone's time shifts them. The app
+hands a timer or alarm to the Clock app but gets no confirmation back: "Timer set" then means that the Clock app was
+launched with it.
+
+`open_app`, `web_search` and `call` launch directly only while Hermes Voice is on the phone's screen (the overlay
+permission does not change that); otherwise they post a notification to tap and say so ("Open the phone and tap the
+notification to open Spotify"). In-app timers and alarms, reminders and these taps all need the **Notifications**
+permission; without it the result ends in "notifications off".
 
 Other abilities come from Hermes itself (questions, research, calendar/email tools, notes, cron, …) — anything
 the agent can do, it can answer aloud.
@@ -59,7 +79,13 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
   The app uses these gateway endpoints (verified against Hermes Agent v1.0.8):
   `GET /auth/native/authorize` · `POST /auth/native/token` · `POST /auth/native/refresh` · `GET /api/auth/me` ·
   `POST /api/auth/ws-ticket` · `WS /api/ws` (JSON-RPC) · `POST /api/audio/transcribe` ·
-  `POST /api/audio/speak` · `GET /api/audio/voice-config`.
+  `POST /api/audio/speak` · `WS /api/audio/speak-stream` · `GET /api/audio/voice-config`. Each WebSocket is opened
+  with its own one-time ticket from `/api/auth/ws-ticket`. (`speak-stream` was checked against the gateway's source, not
+  as part of that live check.)
+- **Recommended gateway setting for phone actions**: `voice.concise_responses: false`. Spoken turns are sent with
+  `voice_turn: true`, and by default the gateway then tells the model not to use code blocks, while phone actions need
+  the fenced `hermes-device` block. The app's prompt says that the block is required anyway, but how reliably models
+  follow that with the setting left on has not been measured.
 - A way for the phone to reach that listener. When the gateway has `webapp.public_url` configured (e.g.
   `https://<machine>.<tailnet>.ts.net`), use that public URL as the app's **Server URL** so browser sign-in
   redirects work cleanly. The listener binds loopback by default, so pick one:
@@ -76,10 +102,11 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
 
 ## Install on GrapheneOS
 
-1. Build or take the signed APK: `dist/hermes-voice-0.2.0.apk` (or run `./gradlew :app:assembleRelease`).
+1. Build or take the signed APK: `dist/hermes-voice-0.5.6.apk` (named `dist/hermes-voice-<version>.apk`; or run
+   `./gradlew :app:assembleRelease`).
 2. Install it — either
    ```bash
-   adb install -r dist/hermes-voice-0.2.0.apk
+   adb install -r dist/hermes-voice-0.5.6.apk
    ```
    or copy the APK to the phone and open it (GrapheneOS lets you install sideloaded APKs from Files).
 3. Make it the default assistant: **Settings → Apps → Default apps → Digital assistant app → Hermes Voice**.
@@ -106,11 +133,32 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
 Trigger the assistant (long-press home / assistant gesture) and tap the mic button to speak (or enable
 **Listen automatically** in Settings for hands-free listening). Speak, then pause — the
 reply appears and is read aloud (if "Speak replies" is on), and requested phone actions run and show as chips.
-Tap the mic to stop recording early, type instead, or tap the refresh icon for a new conversation. The card
-closes automatically 6 s after an exchange that finished since you opened it with the assistant gesture.
+Tap the mic to stop recording early or to interrupt a spoken reply, type instead, or tap the refresh icon for a new
+conversation. The card closes automatically 6 s after an exchange that finished since you opened it with the assistant
+gesture, but not while the text field has the focus or holds a draft.
 
 Examples: *"Set a timer for 10 minutes"*, *"Set an alarm for 6:45 am"*, *"Remind me in an hour to call the
 dentist"*, *"Open Spotify"*, *"Search for a recipe for lentil soup"*, *"Turn off the flashlight"*.
+
+In Settings, "Speak replies" and "Listen automatically" are saved as soon as you switch them. Changing the server URL
+signs you out, so the app asks first.
+
+### Response time
+
+What keeps the wait short (0.5.6):
+
+- While you speak, the app refreshes the sign-in if needed, opens the gateway connection and resumes the conversation.
+  The prepared connection is checked with a `gateway.ping` (2 s limit) before use; if it is dead, or not ready 3 s
+  after transcription, the turn connects afresh.
+- Recording ends 750 ms (phone) or 900 ms (car) after you stop speaking, and the silence around your words is cut off
+  before the upload (not after a manual Stop).
+- Spoken turns are marked `voice_turn`, and resuming skips the transcript (`omit_messages`). A gateway too old to know
+  either field is asked again without it.
+- Phone replies are spoken as they stream in (see *Voice out*).
+
+Each spoken turn that finishes logs one line with stage durations in ms and no content (`adb logcat -s HermesVoice`;
+the car's line starts with `car turn timing:`, `-1` = the stage did not happen):
+`turn timing: rec=… stt=… ws=… agent=… tts=… play=… total=…`
 
 ## Car (AARE / Gearslip / myCar / Android Auto)
 
@@ -129,12 +177,14 @@ to Hermes from the car screen.
 - **Where to find it**: open the car launcher (e.g. **AARE → Apps → Hermes**, **Gearslip → Apps → Hermes**,
   or **myCar**). With AARE the voice button also opens it directly (see above).
 - **Voice input**: tap **Talk** to record (and **Stop** to finish early, or **Talk** while Hermes is speaking
-  to barge in), or **New chat** to start a fresh conversation.
+  to barge in; while it is thinking, **Stop** cancels the request but keeps the conversation), or **New chat** to start a fresh conversation.
   - **Car microphone (preferred, v0.4.1)**: when the Car App host lends the car's own microphone through
     the Car App Library (`CarAudioRecord` → `IAppHost.openMicrophone`), the tile records from it — no phone
     microphone, no Settings toggle. Gearslip does once patched with `docs/gearslip-openmicrophone.patch`
     (upstream Gearslip currently returns `null` from `openMicrophone`; the patch pipes its `CarMic` 16 kHz
     PCM to the app). Google's Android Auto supports the same API natively (for Play-installed apps).
+    A host may refuse once, so the app gives up on the car microphone only after two failed attempts in a row, and
+    then until the tile is reopened.
   - **Phone microphone (fallback)**: a host that offers no car microphone falls back to the phone's
     microphone (same 16 kHz VAD recorder as the phone app). Android 11+ only lets a background app record
     when a microphone-type foreground service is already running, so in that case turn on **Car mic** in
@@ -152,19 +202,22 @@ to Hermes from the car screen.
     the phone recorder (phone app and phone-mic fallback) picks up quiet speech the same way.
 - **Connection & replies**: reuses the phone app's Hermes connection (same OAuth tokens and session). Connect
   once in **Hermes Voice → Settings → Connect** on the phone and grant Microphone permission there first.
-  Replies are always read aloud in the car.
+  Replies are always read aloud in the car, as one clip after the reply is complete (`POST /api/audio/speak`; the
+  car does not use the streaming path).
 - **Car audio**: hosts like AARE (without root/Shizuku) and Gearslip copy the phone's **media** audio to the
   car, so the reply plays as media speech (it ducks music while speaking and follows the car's media volume).
   If the reply is silent, check that the host's car audio is set up (AARE → **Car audio**: screen-capture
   consent or Shizuku/root). Failures are logged under the `HermesVoice` log tag.
 - **Look & live captions (v0.4.3)**: on car API 7+ the screen has a header with the app icon, and
-  Talk/Stop/New chat have their own icons (Stop turns red while listening). While Hermes speaks the reply,
+  Talk/Stop/New chat have their own icons (Stop is red). While Hermes speaks the reply,
   the Hermes row shows the words as they are spoken (word-by-word captions synced to the TTS audio,
   refreshed only when the text changes, scrolling up line by line in long replies). The three-row layout (status, You, Hermes) stays within an
   800×480 pane without scrolling.
 - **Phone actions**: device actions requested by Hermes (timers, reminders, alarms, etc.) execute on the phone
-  and are summarized on the car screen as a second line on the Hermes row (`✓ Timer set · Pasta · 2:00`). Only actions that
-  really happened get the ✓; opening apps, searches and calls need a tap on the phone's notification instead.
+  and are summarized on the car screen as a second line on the Hermes row (`✓ Timer set · Pasta · 2:00`). Only
+  completed actions get the ✓; opening apps, searches and calls need a tap on the phone's notification instead.
+  Timers and alarms reach the phone's Clock app only with "Display over other apps" granted to Hermes Voice
+  (**Settings → Timers in Clock app**); otherwise they are set in-app.
 - **Host allowlist**: release builds accept only the verified release signing certificates for **AARE**
   (`net.prototux.aare`, v1.6.0), **Gearslip** (`app.seb3thehacker.gearslip`) and **myCar**
   (`io.github.sirionero.mycar`) plus Google's Android Auto / Android Automotive hosts (from the Car App
@@ -185,7 +238,8 @@ to Hermes from the car screen.
   reason; enable it in Settings if you want hands-free listening.
 - **Transport security**: use `https://` (Tailscale Serve / Cloudflare Tunnel). Plain `http://` is accepted
   only for literal private LAN IP addresses (and `localhost`) — public hosts and hostnames such as `.ts.net`
-  or `.local` require `https://`. OkHttp automatic redirects (`followRedirects` and `followSslRedirects`) are
+  or `.local` require `https://`. URLs with a user name or password, `?`, `#` or an IP address with leading zeros are
+  rejected. OkHttp automatic redirects (`followRedirects` and `followSslRedirects`) are
   disabled so requests are never silently downgraded or re-POSTed.
 - **Token storage & disconnect**: no password is stored in the app. OAuth bearer access/refresh tokens,
   account label, saved conversation id and pending reminders, timers and alarms are stored unencrypted in the app's private
@@ -195,14 +249,23 @@ to Hermes from the car screen.
   so previously issued tokens expire on their own TTL.
 - **Lock-screen & temp-file hygiene**: reminder, timer, alarm, phone-action and sign-in notifications use `VISIBILITY_PRIVATE` with
   generic public lock-screen text; account labels/emails are not written to logs; TTS audio temp files are
-  deleted when playback finishes or errors.
+  deleted when playback finishes, errors or is cancelled, and leftovers of an earlier run at app start. Streamed
+  speech is never written to a file.
 - **Prompt-injection & device-action limits**: model-emitted `hermes-device` actions are validated and bounded
-  (at most 5 actions per reply, duplicates dropped, numeric ranges clamped, reminders, and timers plus alarms, capped at 50 entries and
-  200 characters, unknown types ignored). `cancel_reminders` only runs when the user's actual utterance asks to
-  cancel reminders ("remind me to cancel my gym membership" does not), `call` only opens the dialer (never places a call), and `web_search` always opens a fixed
-  URL-encoded DuckDuckGo URL. Other device actions (timers, alarms, reminders, opening apps, flashlight) still
-  auto-run on the assistant's reply — keep this residual prompt-injection risk in mind when using Hermes with
-  untrusted external content.
+  (at most 5 actions per reply, duplicates dropped, out-of-range numbers and unknown types refused, reminders, and
+  timers plus alarms, capped at 50 entries each; reminder texts, labels, app names, searches and call targets cut to
+  200 characters). The block is recognised tolerantly (in the middle of a line, in any case, with spaces after the
+  backticks), but one quoted **inside another code block is not executed**. A block that cannot be read is removed and
+  reported as "Couldn't read the phone action". `cancel_reminders` only runs when the user's actual utterance asks to
+  cancel reminders ("remind me to cancel my gym membership" does not), `call` only opens the dialer (never places a
+  call), and `web_search` always opens a fixed URL-encoded DuckDuckGo URL. Other device actions (timers, alarms,
+  reminders, opening apps, flashlight) still auto-run on the assistant's reply — keep this residual prompt-injection
+  risk in mind when using Hermes with untrusted external content.
+- **Stale replies**: if you sign out, change the server or start a new conversation while a turn is running, its phone
+  actions do not run and the rest of its reply is not spoken. The turn has already run on the gateway by then.
+- **Bounded input**: gateway frames (4 M characters), HTTP responses (8 MiB), streamed replies (200,000 characters) and
+  queued speech audio (4 MiB) are capped. During sign-in the loopback listener serves at most 8 connections at a time
+  and drops the excess, so another app cannot end the sign-in by opening many.
 
 ## Development
 
@@ -212,7 +275,8 @@ export PATH="$JAVA_HOME/bin:$PATH"
 ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
 ```
 
-- Kotlin + Jetpack Compose, minSdk 28, target/compileSdk 35. Dependencies: Compose (BOM), OkHttp, coroutines;
+- Kotlin + Jetpack Compose, minSdk 28, target/compileSdk 35. Dependencies: Compose (BOM), OkHttp, coroutines,
+  Car App Library (`app` and `app-projected` 1.8.0);
   JSON via `org.json` on device and a tiny pure-Kotlin parser for the device-action blocks (so the parser is
   unit-testable on the JVM).
 - `docs/SPEC.md` — full wire-protocol and behaviour spec (verified live against Hermes Agent 1.0.8).
@@ -220,21 +284,41 @@ export PATH="$JAVA_HOME/bin:$PATH"
   `docs/SPEC-oauth-fix.md` — application-scoped sign-in flow, `AuthCallbackService` foreground service, and
   concurrent callback server fix.
   `docs/SPEC-fixes.md` — the code-review fix pass.
-  `docs/SPEC-security.md` — the security hardening pass (S1–S9).
-- Source layout (`app/src/main/java/com/hermesvoice/`): `MainActivity` (assist overlay UI), `VoiceViewModel`
-  (state machine), `SettingsActivity`, `NativeAuth` (PKCE + loopback OAuth callback server), `NativeAuthFlow`
-  (application-scoped OAuth state machine), `AuthCallbackService` (`dataSync` foreground service keeping the
-  process awake during browser sign-in), `AuthSession`
-  (token refresh), `HermesHttp` (shared OkHttp clients), `HermesClient` (sign-in + audio HTTP), `GatewayTurnRunner` / `GatewayTurn` (one agent turn over the WebSocket JSON-RPC),
-  `VoiceRecorder` / `RecordingControl` / `FocusHold` / `VoiceEndpointer` / `PcmFrameAssembler` / `WavEncoder`
-  (audio), `Prompts`, `DeviceActionParser`, `DeviceActions`, `ActivityLaunch` (launch or tap-to-run notification),
-  `ClockAlarms` (+ `ClockReceiver`) and `ClockStore` (timers and alarms), `Reminders` (+ `ReminderReceiver`,
-  `BootReceiver`), `ReminderStore`, `SettingsStore`.
-- Tests: JVM unit tests covering PKCE / authorize URLs / loopback callback parsing & server (incl. state
-  validation), device-action guards and parser (blocks, cap/dedupe, malformed/deep JSON, CRLF, unclosed
-  fences), WAV header, VAD end-pointing (incl. scattered noise), PCM frame assembly for short reads, URL
-  normalisation/cleartext policy, prompt contents, token refresh races, the reminder and timer/alarm stores, alarm times, recording stop/hand-over
-  and audio focus bookkeeping.
+  `docs/SPEC-security.md` — the security hardening pass (S1–S10).
+  `docs/SPEC-car.md` — the car tile. `docs/SPEC-clock-app.md` — timers and alarms in the Clock app.
+  `docs/SPEC-latency-1.md` … `-4.md` — the latency work. `docs/SPEC-audit-A.md` / `-B.md` — the fixes from the
+  0.5.5 audit.
+- Source layout (`app/src/main/java/com/hermesvoice/`):
+  - UI and state: `MainActivity` (assist overlay UI), `VoiceViewModel` (state machine), `SettingsActivity`,
+    `SettingsStore`, `AppSupport` (shared helpers), `HermesVoiceApp` (in `ActivityLaunch.kt`).
+  - Sign-in and HTTP: `NativeAuth` (PKCE + loopback OAuth callback server), `NativeAuthFlow` (application-scoped OAuth
+    state machine), `AuthCallbackService` (`dataSync` foreground service keeping the process awake during browser
+    sign-in), `AuthSession` (token refresh), `HermesHttp` (shared OkHttp clients), `CancellableCalls`, `HermesClient`
+    (sign-in, audio HTTP, turn preparation).
+  - Agent turn: `GatewayTurnRunner` / `GatewayTurn` (one agent turn over the WebSocket JSON-RPC), `GatewayJson`,
+    `StreamedText`, `TurnGuard` (drops replies of a signed-out or cleared conversation), `TurnTiming` (timing log),
+    `Prompts`.
+  - Audio in: `VoiceRecorder`, `RecordingControl`, `FocusHold`, `VoiceEndpointer`, `AdaptiveSpeechLevel`,
+    `PcmFrameAssembler`, `PcmTrim` (cuts off silence), `WavEncoder`, `CarMicService`.
+  - Speech out: `SpeakStream` (streaming TTS), `SpeakableText` (what may be spoken), `SpeechFiles` (fetched clips).
+  - Phone actions: `HermesDeviceBlocks` (fence rules shared by parser, speech and display), `DeviceActionParser`,
+    `DeviceActions`, `ActivityLaunch` (launch or tap-to-run notification), `ClockAlarms` (+ `ClockReceiver`) and
+    `ClockStore` (in-app timers and alarms), `Reminders` (+ `ReminderReceiver`, `BootReceiver`), `ReminderStore`.
+  - Car (`car/`): `HermesCarAppService`, `HermesCarSession`, `HermesCarScreen`, `CarVoiceController`,
+    `CarMicRecorder`, `CarMicRetry`, `CarMicDiagnostics`, `CarTexts`.
+- Tests (`app/src/test/java/com/hermesvoice/`): JVM unit tests covering
+  - sign-in: PKCE, authorize URLs, loopback callback parsing and server (state validation, excess connections), token
+    refresh races, session and auth generations, URL normalisation/cleartext policy;
+  - turns: gateway protocol incl. prepared connections and ping (`GatewayTurnRunnerTest`, `GatewayTurnTest`), response
+    size limit (`CancellableCallsTest`), `StreamedTextTest`, `TurnGuardTest`, `TurnTimingTest`, prompt contents;
+  - speech: `SpeakStreamTest`, `SpeakableTextTest`, `SpeechFilesTest`;
+  - audio: WAV header, VAD end-pointing and adaptive level, PCM frame assembly, `PcmTrimTest`, recording
+    stop/hand-over, audio focus bookkeeping;
+  - actions: parser incl. the fence rules (`DeviceActionParserTest`), guards, execution order (`DeviceActionsRunTest`),
+    launch rules (`ActivityLaunchTest`), reminder and timer/alarm stores, alarm and reminder times;
+  - car: `CarTextsTest`, `CarMicDiagnosticsTest`, `CarMicRetryTest`.
+
+  The view model, the car controller and screen, the Settings screen and the real `AudioTrack` output have no unit tests.
 - Release signing: configure your own release keystore in `keystore.properties` (gitignored — never commit the keystore or passwords). Keep it safe — losing it means future updates cannot install over yours.
 - Emulator notes (for headless CI-like testing): use an AOSP `default;x86_64` image. Without KVM, run
   `ANDROID_I_WANT_MY_TCG=yes emulator -avd hv_phone -accel off -gpu swiftshader_indirect -no-window -no-audio`;
@@ -247,10 +331,16 @@ export PATH="$JAVA_HOME/bin:$PATH"
 - No wake word and no on-device STT: the gateway must be reachable for each turn (reminder *delivery* is
   local and works offline once set).
 - Device actions depend on the agent emitting the `hermes-device` block; occasionally a model may phrase a
-  confirmation without emitting it (the reply still appears).
-- Reminders, timers and alarms are stored in the app (not synced to a calendar or shown in the Clock app); they
+  confirmation without emitting it (the reply still appears). See the `voice.concise_responses` setting under
+  *Requirements*.
+- Reminders, and timers and alarms set in-app, are stored in the app (not synced to a calendar or shown in the Clock app); they
   survive reboot via `BootReceiver`, but only ring once the phone has been unlocked after the reboot.
-- A pending alarm cannot be listed or cancelled in the app yet (a running timer can, from its notification), and it
+- A pending in-app alarm cannot be listed or cancelled in the app yet (a running in-app timer can, from its notification), and it
   keeps its moment in time when the phone changes time zone.
-- Voice output is one clip per reply (not sentence-streamed); there is no barge-in while speaking.
+- Speech input is not streamed: the recording is uploaded and transcribed after you stop speaking.
+- Only spoken turns on the phone stream their speech; typed turns and the car play one clip per reply. Interrupting a
+  reply takes a tap: Hermes does not listen while it speaks.
+- **Retry** appears only when the request did not reach the agent. If the connection is lost later, Hermes says that the
+  request may already have been sent; asking again may carry it out twice.
+- In-app timers follow the phone's wall clock; changing the phone's time shifts them.
 - Opening an app or the dialer moves the phone away from the assistant card; press Back to return to it.

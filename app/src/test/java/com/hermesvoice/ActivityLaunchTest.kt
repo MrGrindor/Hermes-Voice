@@ -48,6 +48,36 @@ class ActivityLaunchTest {
     }
 
     @Test
+    fun theClockAppMayBeLaunchedFromTheScreen() {
+        assertTrue(clockLaunchAllowed(visible = true, canDrawOverlays = false))
+    }
+
+    @Test
+    fun theClockAppMayBeLaunchedFromTheBackgroundWithTheOverlayPermission() {
+        assertTrue(clockLaunchAllowed(visible = false, canDrawOverlays = true))
+    }
+
+    @Test
+    fun theClockAppMayNotBeLaunchedFromTheBackgroundWithoutTheOverlayPermission() {
+        assertFalse(clockLaunchAllowed(visible = false, canDrawOverlays = false))
+    }
+
+    @Test
+    fun theClockAppMayBeLaunchedFromTheScreenWithTheOverlayPermissionToo() {
+        assertTrue(clockLaunchAllowed(visible = true, canDrawOverlays = true))
+    }
+
+    @Test
+    fun onlyTheSystemChooserOrNothingCountsAsChooser() {
+        for (pkg in listOf(null, "", "android", "com.android.internal.app")) {
+            assertTrue("$pkg", isChooserPackage(pkg))
+        }
+        for (pkg in listOf("com.android.deskclock", "com.google.android.deskclock", "org.fossify.clock", "androidx.clock")) {
+            assertFalse(pkg, isChooserPackage(pkg))
+        }
+    }
+
+    @Test
     fun theAppStaysVisibleWhileOneActivityReplacesAnother() {
         val activities = StartedCount()
         assertFalse(activities.any)

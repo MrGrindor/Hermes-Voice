@@ -10,7 +10,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * In-memory gateway: records the client's requests and answers each through [onRequest], which may
- * also emit events. Handles session.resume/create and client.capabilities by default.
+ * also emit events. Handles session.resume/create and gateway.ping by default.
  */
 internal class FakeGateway(
     private val ready: Boolean = true,
@@ -19,6 +19,9 @@ internal class FakeGateway(
     val requests = CopyOnWriteArrayList<JSONObject>()
     @Volatile var closed = false
     @Volatile var cancelled = false
+    @Volatile var connections = 0
+    @Volatile var closeCount = 0
+    @Volatile var cancelCount = 0
     private lateinit var listener: WebSocketListener
     private lateinit var request: Request
 
@@ -28,6 +31,7 @@ internal class FakeGateway(
         requests.first { it.getString("method") == method }.getJSONObject("params")
 
     override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+        connections++
         this.request = request
         this.listener = listener
         if (ready) receive("""{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}""")
@@ -62,6 +66,7 @@ internal class FakeGateway(
         if (!onRequest(method, frame)) {
             when (method) {
                 "session.resume", "session.create" -> result(frame, """{"session_id":"s1"}""")
+                "gateway.ping" -> result(frame, """{"ok":true}""")
             }
         }
         return true
@@ -70,14 +75,34 @@ internal class FakeGateway(
     override fun send(bytes: ByteString): Boolean = false
     override fun request(): Request = request
     override fun queueSize(): Long = 0L
-    override fun close(code: Int, reason: String?): Boolean = true.also { closed = true }
+    override fun close(code: Int, reason: String?): Boolean = true.also {
+        closed = true
+        closeCount++
+    }
     override fun cancel() {
         cancelled = true
+        cancelCount++
     }
 }
 
 internal class FakeSessions(override var sessionId: String = "") : SessionIdStore {
+    private val lock = Any()
+    private var generation = 0L
+
     override fun clearSession() {
-        sessionId = ""
+        synchronized(lock) {
+            generation++
+            sessionId = ""
+        }
     }
+
+    override fun sessionGeneration(): Long = synchronized(lock) { generation }
+
+    override fun compareAndSetSession(expected: String, newValue: String): Boolean =
+        synchronized(lock) {
+            if (sessionId != expected) return false
+            if (newValue != expected) generation++
+            sessionId = newValue
+            true
+        }
 }

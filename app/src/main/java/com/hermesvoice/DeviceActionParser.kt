@@ -43,80 +43,58 @@ data class DeviceAction(
 data class ParsedReply(
     val text: String,
     val actions: List<DeviceAction>,
+    /** At least one device block was found that held no readable action. */
+    val unreadableDeviceBlock: Boolean = false,
 )
 
 /**
- * Parses ```hermes-device fenced JSON blocks out of assistant replies.
+ * Parses ```hermes-device fenced JSON blocks (see [HermesFenceScanner]) out of assistant replies.
  * Uses a small pure-Kotlin JSON parser instead of org.json so JVM unit tests run
  * without Android's stubbed android.jar or extra test dependencies.
  */
 object DeviceActionParser {
     const val MAX_ACTIONS_PER_REPLY = 5
 
-    private val OPEN_FENCE = Regex("^\\s*```hermes-device\\s*$")
-    private val CLOSE_FENCE = Regex("^\\s*```\\s*$")
-    private val MULTI_NEWLINES = Regex("\n{3,}")
+    /** Shown when a reply had an action block but nothing in it could be run. */
+    const val UNREADABLE_ACTION_NOTE = "Couldn't read the phone action"
 
     fun parse(raw: String): ParsedReply {
-        val normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
-        val lines = normalized.split("\n")
-
-        val keptLines = mutableListOf<String>()
+        val split = HermesDeviceBlocks.split(raw)
         val actions = mutableListOf<DeviceAction>()
         val seenActions = HashSet<DeviceAction>()
-
-        var inBlock = false
-        val blockLines = mutableListOf<String>()
-
-        for (line in lines) {
-            if (!inBlock) {
-                if (OPEN_FENCE.matches(line)) {
-                    inBlock = true
-                    blockLines.clear()
-                } else {
-                    keptLines.add(line)
-                }
-            } else {
-                if (CLOSE_FENCE.matches(line)) {
-                    extractActions(blockLines.joinToString("\n"), actions, seenActions)
-                    blockLines.clear()
-                    inBlock = false
-                } else {
-                    blockLines.add(line)
-                }
-            }
+        var unreadable = false
+        for (body in split.bodies) {
+            if (!extractActions(body, actions, seenActions)) unreadable = true
         }
-
-        // Unclosed fence: treat the rest of the text as the block body.
-        if (inBlock) {
-            extractActions(blockLines.joinToString("\n"), actions, seenActions)
-        }
-
-        val cleaned = keptLines
-            .joinToString("\n")
-            .replace(MULTI_NEWLINES, "\n\n")
-            .trim()
-
-        val finalText = if (cleaned.isEmpty() && actions.isNotEmpty()) "Done." else cleaned
-        return ParsedReply(text = finalText, actions = actions)
+        return ParsedReply(
+            text = if (split.text.isEmpty() && actions.isNotEmpty()) "Done." else split.text,
+            actions = actions,
+            unreadableDeviceBlock = unreadable,
+        )
     }
 
+    /** The part of a still streaming reply to show: without device blocks, finished or not. */
+    fun visibleReply(accumulated: String): String =
+        HermesDeviceBlocks.split(accumulated, streaming = true).text
+
+    /** Adds the actions in [body] to [out]. Returns false when it holds no action at all. */
     private fun extractActions(
         body: String,
         out: MutableList<DeviceAction>,
         seen: MutableSet<DeviceAction>,
-    ) {
-        val trimmed = body.trim()
-        if (trimmed.isEmpty()) return
+    ): Boolean {
+        if (body.isEmpty()) return false
         val parsed = try {
-            MiniJson.parse(trimmed)
+            MiniJson.parse(body)
         } catch (_: Throwable) {
-            return
+            return false
         }
+        var found = false
 
         fun record(item: Any?) {
-            if (out.size >= MAX_ACTIONS_PER_REPLY) return
             val action = toAction(item) ?: return
+            found = true
+            if (out.size >= MAX_ACTIONS_PER_REPLY) return
             if (seen.add(action)) {
                 out.add(action)
             }
@@ -141,6 +119,7 @@ object DeviceActionParser {
                 }
             }
         }
+        return found
     }
 
     private fun toAction(value: Any?): DeviceAction? {

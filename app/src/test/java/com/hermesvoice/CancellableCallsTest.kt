@@ -52,6 +52,23 @@ class CancellableCallsTest {
     }
 
     @Test
+    fun bodiesOverTheLimitAreRefused() {
+        fun read(headers: String, body: String): Result<String> {
+            var result: Result<String>? = null
+            withServer({
+                it.getOutputStream().write("HTTP/1.1 200 OK\r\n$headers\r\n$body".toByteArray())
+            }) { request -> result = runCatching { runBlocking { client.newCall(request).awaitRaw(maxBytes = 5L) }.body } }
+            return result!!
+        }
+        assertEquals("12345", read("Content-Length: 5\r\n", "12345").getOrThrow())
+        for (headers in listOf("Content-Length: 6\r\n", "Connection: close\r\n")) {
+            val error = read(headers, "123456").exceptionOrNull()
+            assertTrue(error is HermesException)
+            assertEquals("Response too large", error!!.message)
+        }
+    }
+
+    @Test
     fun cancellingTheCoroutineAbortsAHungCall() {
         val received = CompletableDeferred<Unit>()
         val aborted = CompletableDeferred<Unit>()

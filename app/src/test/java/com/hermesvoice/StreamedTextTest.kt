@@ -53,4 +53,32 @@ class StreamedTextTest {
         text.showNew { shown.add(it) }
         assertEquals(listOf("ab"), shown)
     }
+
+    @Test
+    fun textBeyondTheLimitIsIgnored() {
+        val text = StreamedText()
+        text.append("x".repeat(StreamedText.MAX_CHARS - 1))
+        text.append("yz")
+        text.append("more")
+        text.segmentBreak()
+        assertEquals("x".repeat(StreamedText.MAX_CHARS - 1) + "y", text.toString())
+        val shown = mutableListOf<String>()
+        text.showNew { shown.add(it) }
+        text.append("more")
+        text.showNew { shown.add(it) }
+        assertEquals(listOf(StreamedText.MAX_CHARS), shown.map { it.length })
+    }
+
+    @Test
+    fun segmentBreakAddsASpaceOnlyWhereOneIsMissing() {
+        val text = StreamedText()
+        text.segmentBreak()
+        assertEquals("", text.toString())
+        text.append("one")
+        text.segmentBreak()
+        text.segmentBreak()
+        text.append("two\n")
+        text.segmentBreak()
+        assertEquals("one two\n", text.toString())
+    }
 }

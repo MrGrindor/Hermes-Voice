@@ -1,5 +1,6 @@
 package com.hermesvoice
 
+import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
@@ -23,6 +24,29 @@ import java.util.concurrent.atomic.AtomicLong
 internal interface SessionIdStore {
     var sessionId: String
     fun clearSession()
+    fun compareAndSetSession(expected: String, newValue: String): Boolean
+
+    /** Grows with every [clearSession] and every id changed by [compareAndSetSession]. */
+    fun sessionGeneration(): Long
+}
+
+/**
+ * The saved session as one turn (or its preparation) sees it. Ids are only saved while nothing but
+ * the turn itself has changed the session, so a conversation cleared meanwhile stays cleared.
+ */
+private class TurnSession(private val store: SessionIdStore, private val onSaved: () -> Unit) {
+    private var generation = store.sessionGeneration()
+
+    val savedId: String get() = store.sessionId.trim()
+    val isUnchanged: Boolean get() = store.sessionGeneration() == generation
+
+    /** Replaces [expected] by the different id [newId]. Returns false when the user was faster. */
+    fun replace(expected: String, newId: String): Boolean {
+        if (!store.compareAndSetSession(expected, newId)) return false
+        generation++
+        onSaved()
+        return isUnchanged
+    }
 }
 
 internal class GatewayTimeouts(
@@ -31,68 +55,227 @@ internal class GatewayTimeouts(
     val turnMs: Long = 120_000L,
     /** Bounds each step of stopping an abandoned turn, which the caller has to wait for. */
     val stopMs: Long = 2_000L,
+    /** How long a prepared socket may take to show that it is still alive. */
+    val pingMs: Long = 2_000L,
 )
+
+/**
+ * A gateway WebSocket prepared ahead of `prompt.submit` (connected, `gateway.ready` received,
+ * `client.capabilities` sent, and any saved session resumed). Never creates a new session.
+ */
+internal class PreparedTurn internal constructor(
+    internal val connection: GatewayConnection,
+    val sessionId: String?,
+    val sessionCreated: Boolean = false,
+    internal val baseUrl: String? = null,
+    internal val authGeneration: Long? = null,
+) {
+    val isUsable: Boolean get() = connection.isUsable
+
+    internal fun claim(turn: GatewayTurn): Boolean = connection.attachTurn(turn)
+
+    /** Graceful close (1000) for an unused prepared socket. Safe to call repeatedly from any thread. */
+    fun close() {
+        connection.close()
+    }
+
+    /** Immediate drop (`socket.cancel()`). Safe to call repeatedly from any thread. */
+    fun cancel() {
+        connection.cancel()
+    }
+}
 
 /**
  * Runs one prompt turn per call, each over its own gateway WebSocket. Only this class's own timeouts
  * become a [HermesException]; a timeout or cancellation of the caller passes through unchanged.
+ * Once `prompt.submit` was sent, every failure is marked [HermesException.mayHaveRun], unless the
+ * gateway answered the submit itself with an error.
  */
 internal class GatewayTurnRunner(
     private val webSockets: WebSocket.Factory,
     private val sessions: SessionIdStore,
     private val timeouts: GatewayTimeouts = GatewayTimeouts(),
 ) {
-    /** [onDelta] receives the reply streamed so far, at a bounded rate; [onStatus] status hints. */
+    /** Cleared when this gateway turns out to be too old to know the field. */
+    @Volatile private var sendVoiceTurn = true
+    @Volatile private var sendOmitMessages = true
+
+    /**
+     * Opens a gateway socket, awaits `gateway.ready`, sends `client.capabilities`, and resumes any
+     * saved session. Does not create a new session when none is saved (that waits until submit).
+     * Cancels the socket and rethrows on any failure.
+     */
+    suspend fun prepare(
+        request: Request,
+        baseUrl: String? = null,
+        authGeneration: Long? = null,
+    ): PreparedTurn {
+        val gateway = GatewayConnection()
+        try {
+            gateway.open(webSockets, request)
+            val resumedId = setupConnection(gateway, TurnSession(sessions, onSaved = {}))
+            return PreparedTurn(
+                connection = gateway,
+                sessionId = resumedId,
+                sessionCreated = false,
+                baseUrl = baseUrl,
+                authGeneration = authGeneration,
+            )
+        } catch (e: Throwable) {
+            gateway.cancel()
+            throw e
+        }
+    }
+
+    /**
+     * [onDelta] receives the reply streamed so far, at a bounded rate; [onStatus] status hints.
+     * [voiceTurn] marks a spoken prompt; [onConnected] is called once the session is ready for it.
+     * If [prepared] is usable and still matches the saved session, it is reused; otherwise it is
+     * closed and a fresh connection is opened. Ownership of [prepared] always passes to this call.
+     * [onSessionSaved] is called for each change this turn itself makes to the saved session id.
+     */
     suspend fun run(
         request: Request,
         promptText: String,
         onDelta: (String) -> Unit,
         onStatus: (String) -> Unit,
-    ): String = coroutineScope {
-        // Events keep arriving while a cancelled turn is being stopped; its caller has moved on.
-        val job = currentCoroutineContext().job
-        val showDelta: (String) -> Unit = { if (job.isActive) onDelta(it) }
-        val streamedText = StreamedText()
-        val turn = GatewayTurn(
-            streamedText = streamedText,
-            onStatus = { if (job.isActive) onStatus(it) },
-        )
-        val gateway = GatewayConnection(turn)
-        gateway.open(webSockets, request)
-        val deltas = launch { streamedText.showWhileStreaming(showDelta) }
-        var submission: Deferred<JSONObject>? = null
-        var completed = false
+        voiceTurn: Boolean = false,
+        onConnected: () -> Unit = {},
+        prepared: PreparedTurn? = null,
+        onSessionSaved: () -> Unit = {},
+    ): String = run(
+        requestProvider = { request },
+        promptText = promptText,
+        onDelta = onDelta,
+        onStatus = onStatus,
+        voiceTurn = voiceTurn,
+        onConnected = onConnected,
+        prepared = prepared,
+        onSessionSaved = onSessionSaved,
+    )
+
+    suspend fun run(
+        requestProvider: suspend () -> Request,
+        promptText: String,
+        onDelta: (String) -> Unit,
+        onStatus: (String) -> Unit,
+        voiceTurn: Boolean = false,
+        onConnected: () -> Unit = {},
+        prepared: PreparedTurn? = null,
+        onSessionSaved: () -> Unit = {},
+    ): String {
+        var adopted: PreparedTurn? = null
         try {
-            gateway.awaitReady(timeouts.readyMs)
-            // Advertise client capabilities before session calls (FIFO over the WebSocket).
-            gateway.request("client.capabilities", JSONObject().put("server_requests", true))
-            val sessionId = resumeSavedSession(gateway) ?: createSession(gateway)
-            // The turn timeout starts at submit.
-            val reply = withTimeoutOrNull(timeouts.turnMs) {
-                turn.submitting(sessionId)
-                val response = gateway.request("prompt.submit", submitParams(sessionId, promptText))
-                submission = response
-                acceptSubmission(turn, gateway.await(response, "prompt.submit", timeouts.rpcMs))
-                turn.awaitReply()
-            } ?: throw HermesException("Hermes took too long to answer")
-            completed = true
-            if (reply.isBlank()) {
-                throw HermesException("Hermes returned an empty reply")
-            }
-            reply
-        } finally {
-            withContext(NonCancellable) { deltas.cancelAndJoin() }
-            streamedText.showNew(showDelta)
-            if (completed) {
-                gateway.close()
-            } else {
-                // Without this the abandoned turn keeps running (and acting) on the server.
-                withContext(NonCancellable) {
-                    submission?.let { stopTurn(gateway, turn, it) }
+            return coroutineScope {
+                // Events keep arriving while a cancelled turn is being stopped; its caller has moved on.
+                val job = currentCoroutineContext().job
+                val showDelta: (String) -> Unit = { if (job.isActive) onDelta(it) }
+                val streamedText = StreamedText()
+                val turn = GatewayTurn(
+                    streamedText = streamedText,
+                    onStatus = { if (job.isActive) onStatus(it) },
+                )
+
+                val session = TurnSession(sessions, onSessionSaved)
+                // The session is compared again after the ping, which takes a moment.
+                val candidate = prepared?.takeIf { canReuse(it) && isAlive(it) && canReuse(it) }
+                val gateway: GatewayConnection
+                val resumedSessionId: String?
+                val reusedPrepared: Boolean
+                if (candidate != null && candidate.claim(turn)) {
+                    adopted = candidate
+                    gateway = candidate.connection
+                    resumedSessionId = candidate.sessionId
+                    reusedPrepared = true
+                } else {
+                    prepared?.close()
+                    gateway = GatewayConnection().also { it.attachTurn(turn) }
+                    gateway.open(webSockets, requestProvider())
+                    resumedSessionId = null
+                    reusedPrepared = false
                 }
-                gateway.cancel()
+
+                val deltas = launch { streamedText.showWhileStreaming(showDelta) }
+                var submission: Deferred<JSONObject>? = null
+                var completed = false
+                var mayHaveRun = false
+                try {
+                    val sessionId = if (reusedPrepared) {
+                        resumedSessionId ?: createSession(gateway, session)
+                    } else {
+                        setupConnection(gateway, session) ?: createSession(gateway, session)
+                    }
+                    onConnected()
+                    // The turn timeout starts at submit.
+                    val reply = withTimeoutOrNull(timeouts.turnMs) {
+                        suspend fun submit(markVoice: Boolean): JSONObject {
+                            turn.submitting(sessionId)
+                            val response = gateway.request("prompt.submit", submitParams(sessionId, promptText, markVoice))
+                            submission = response
+                            mayHaveRun = true
+                            return gateway.await(response, "prompt.submit", timeouts.rpcMs)
+                                .also { mayHaveRun = !hasRpcError(it) }
+                        }
+
+                        val markVoice = voiceTurn && sendVoiceTurn
+                        var response = submit(markVoice)
+                        if (markVoice && isInvalidParams(response)) {
+                            response = submit(markVoice = false)
+                            // Refused either way: then the field was not what the gateway objected to.
+                            if (!isInvalidParams(response)) sendVoiceTurn = false
+                        }
+                        acceptSubmission(turn, response)
+                        turn.awaitReply()
+                    } ?: throw HermesException("Hermes took too long to answer")
+                    completed = true
+                    if (reply.isBlank()) {
+                        throw HermesException("Hermes returned an empty reply")
+                    }
+                    reply
+                } catch (e: HermesException) {
+                    throw if (mayHaveRun) HermesException(e.message.orEmpty(), e, mayHaveRun = true) else e
+                } finally {
+                    withContext(NonCancellable) { deltas.cancelAndJoin() }
+                    streamedText.showNew(showDelta)
+                    if (completed) {
+                        gateway.close()
+                    } else {
+                        // Without this the abandoned turn keeps running (and acting) on the server.
+                        withContext(NonCancellable) {
+                            submission?.let { stopTurn(gateway, turn, it) }
+                        }
+                        gateway.cancel()
+                    }
+                }
+            }
+        } finally {
+            if (prepared != null && prepared !== adopted) {
+                prepared.close()
             }
         }
+    }
+
+    private fun canReuse(prepared: PreparedTurn): Boolean =
+        prepared.isUsable && sessions.sessionId.trim() == prepared.sessionId.orEmpty()
+
+    /**
+     * One round trip on a prepared socket: after a network change it can look open but be dead. It
+     * happens before the submit, which cannot safely be repeated. Drops the socket on failure.
+     */
+    private suspend fun isAlive(prepared: PreparedTurn): Boolean = try {
+        // Any answer will do, also an error from a gateway that does not know the method.
+        prepared.connection.call("gateway.ping", JSONObject(), timeouts.pingMs)
+        true
+    } catch (_: HermesException) {
+        prepared.cancel()
+        false
+    }
+
+    private suspend fun setupConnection(gateway: GatewayConnection, session: TurnSession): String? {
+        gateway.awaitReady(timeouts.readyMs)
+        // Advertise client capabilities before session calls (FIFO over the WebSocket).
+        gateway.request("client.capabilities", JSONObject().put("server_requests", true))
+        return resumeSavedSession(gateway, session)
     }
 
     /** Best effort: stops our submitted turn on the server unless it has already ended. */
@@ -122,28 +305,42 @@ internal class GatewayTurnRunner(
      * Resumes the saved conversation and returns its session id, which the gateway may have changed
      * (e.g. to the owner of a compressed session). Forgets it only when the gateway answers that it
      * does not know it; any other error and a lost or slow connection fail the turn and keep it.
+     * Null when there is nothing to resume, also because the conversation was cleared meanwhile.
      */
-    private suspend fun resumeSavedSession(gateway: GatewayConnection): String? {
-        val savedSessionId = sessions.sessionId.trim()
+    private suspend fun resumeSavedSession(gateway: GatewayConnection, session: TurnSession): String? {
+        val savedSessionId = session.savedId
         if (savedSessionId.isEmpty()) return null
-        val response = gateway.call(
-            "session.resume",
-            JSONObject().put("session_id", savedSessionId),
-            timeouts.rpcMs,
-        )
+        suspend fun resume(omitMessages: Boolean): JSONObject {
+            val params = JSONObject().put("session_id", savedSessionId)
+            // Only the id is used; a long conversation's transcript would just slow the turn down.
+            if (omitMessages) params.put("omit_messages", true)
+            return gateway.call("session.resume", params, timeouts.rpcMs)
+        }
+
+        val omitMessages = sendOmitMessages
+        var response = resume(omitMessages)
+        if (omitMessages && isInvalidParams(response)) {
+            response = resume(omitMessages = false)
+            if (!isInvalidParams(response)) sendOmitMessages = false
+        }
         if (hasRpcError(response) && !isSessionNotFound(response)) {
             throw HermesException(extractRpcError(response, "Failed to resume session"))
         }
         val resumedId = response.optJSONObject("result")?.optNonNullString("session_id").orEmpty()
         if (resumedId.isEmpty()) {
-            sessions.clearSession()
+            session.replace(savedSessionId, "")
             return null
         }
-        if (resumedId != savedSessionId) sessions.sessionId = resumedId
-        return resumedId
+        val stillCurrent = if (resumedId != savedSessionId) {
+            session.replace(savedSessionId, resumedId)
+        } else {
+            session.isUnchanged && session.savedId == savedSessionId
+        }
+        return resumedId.takeIf { stillCurrent }
     }
 
-    private suspend fun createSession(gateway: GatewayConnection): String {
+    /** The new session is used for this turn either way, but only saved if the user did not start over. */
+    private suspend fun createSession(gateway: GatewayConnection, session: TurnSession): String {
         val params = JSONObject()
             .put("source", "tui")
             .put("request_id", uuid4Hex())
@@ -161,14 +358,21 @@ internal class GatewayTurnRunner(
         if (sessionId.isEmpty()) {
             throw HermesException("Gateway returned no session_id")
         }
-        sessions.sessionId = sessionId
+        if (session.isUnchanged && !session.replace("", sessionId)) {
+            // Cleared in the very moment of saving: take our id out again (a no-op if it is gone).
+            sessions.compareAndSetSession(sessionId, "")
+        }
         return sessionId
     }
 
-    private fun submitParams(sessionId: String, promptText: String): JSONObject = JSONObject()
-        .put("session_id", sessionId)
-        .put("text", promptText)
-        .put("submission_id", uuid4Hex())
+    private fun submitParams(sessionId: String, promptText: String, voiceTurn: Boolean): JSONObject {
+        val params = JSONObject()
+            .put("session_id", sessionId)
+            .put("text", promptText)
+            .put("submission_id", uuid4Hex())
+        if (voiceTurn) params.put("voice_turn", true)
+        return params
+    }
 
     private companion object {
         const val CLIENT_NAME = "hermes-voice"
@@ -177,27 +381,68 @@ internal class GatewayTurnRunner(
 }
 
 /**
- * One gateway WebSocket for a single [turn]: JSON-RPC 2.0 requests from the client and `event`
- * notifications from the server.
+ * One gateway WebSocket: JSON-RPC 2.0 requests from the client and `event` notifications from the
+ * server. May be prepared ahead of time and have a [GatewayTurn] attached when submitting.
  */
-private class GatewayConnection(private val turn: GatewayTurn) : WebSocketListener() {
+internal class GatewayConnection : WebSocketListener() {
     private val nextRpcId = AtomicLong(0L)
     private val ready = CompletableDeferred<Unit>()
     private val pendingRpc = ConcurrentHashMap<Long, CompletableDeferred<JSONObject>>()
-    private lateinit var socket: WebSocket
+    private val stateLock = Any()
+    private var socket: WebSocket? = null
+    private var turn: GatewayTurn? = null
+    private var terminalError: Throwable? = null
+    private var closed = false
+    private var cancelled = false
+
+    val isUsable: Boolean
+        get() = synchronized(stateLock) {
+            socket != null && turn == null && !closed && !cancelled && terminalError == null
+        }
 
     fun open(webSockets: WebSocket.Factory, request: Request) {
-        socket = webSockets.newWebSocket(request, this)
+        val opened = webSockets.newWebSocket(request, this)
+        val shouldCancel: Boolean
+        val shouldClose: Boolean
+        synchronized(stateLock) {
+            socket = opened
+            shouldCancel = cancelled
+            shouldClose = !cancelled && closed
+        }
+        if (shouldCancel) {
+            opened.cancel()
+        } else if (shouldClose) {
+            opened.close(1000, "done")
+        }
     }
 
-    /** Graceful close after a finished turn. */
+    /** Attaches [turn] to an open, unused connection. Returns false if already used, closed, or failed. */
+    fun attachTurn(turn: GatewayTurn): Boolean = synchronized(stateLock) {
+        if (this.turn != null || closed || cancelled || terminalError != null) {
+            return false
+        }
+        this.turn = turn
+        true
+    }
+
+    /** Graceful close after a finished turn or an unused prepare. Safe to call repeatedly. */
     fun close() {
-        socket.close(1000, "done")
+        val target = synchronized(stateLock) {
+            if (closed || cancelled) return
+            closed = true
+            socket
+        }
+        target?.close(1000, "done")
     }
 
-    /** Drops the connection at once, so a dead one does not linger until the ping timeout. */
+    /** Drops the connection at once, so a dead one does not linger until the ping timeout. Safe to call repeatedly. */
     fun cancel() {
-        socket.cancel()
+        val target = synchronized(stateLock) {
+            if (cancelled) return
+            cancelled = true
+            socket
+        }
+        target?.cancel()
     }
 
     suspend fun awaitReady(timeoutMs: Long) {
@@ -207,10 +452,20 @@ private class GatewayConnection(private val turn: GatewayTurn) : WebSocketListen
 
     /** Sends a request; the returned response may be awaited or ignored. */
     fun request(method: String, params: JSONObject): Deferred<JSONObject> {
+        val currentSocket = synchronized(stateLock) {
+            if (closed || cancelled) throw HermesException("Connection closed")
+            terminalError?.let { throw it }
+            socket ?: throw HermesException("Connection not open")
+        }
         val id = nextRpcId.incrementAndGet()
         val response = CompletableDeferred<JSONObject>()
         pendingRpc[id] = response
-        if (!socket.send(requestFrame(id, method, params))) {
+        val racedError = synchronized(stateLock) { terminalError }
+        if (racedError != null) {
+            pendingRpc.remove(id)
+            throw racedError
+        }
+        if (!currentSocket.send(requestFrame(id, method, params))) {
             pendingRpc.remove(id)
             throw HermesException("Failed to send $method")
         }
@@ -225,6 +480,12 @@ private class GatewayConnection(private val turn: GatewayTurn) : WebSocketListen
         await(request(method, params), method, timeoutMs)
 
     override fun onMessage(webSocket: WebSocket, text: String) {
+        if (text.length > MAX_FRAME_CHARS) {
+            failAll(HermesException("Gateway frame too large"))
+            webSocket.cancel()
+            Log.w(LOG_TAG, "gateway frame too large: ${text.length} chars")
+            return
+        }
         val frame = parseJsonOrNull(text) ?: return
         if (frame.has("method")) {
             if (frame.optNonNullString("method") == "event") {
@@ -232,7 +493,7 @@ private class GatewayConnection(private val turn: GatewayTurn) : WebSocketListen
                 if (params.optNonNullString("type") == "gateway.ready") {
                     ready.complete(Unit)
                 } else {
-                    turn.onEvent(params)
+                    synchronized(stateLock) { turn }?.onEvent(params)
                 }
                 return
             }
@@ -280,8 +541,12 @@ private class GatewayConnection(private val turn: GatewayTurn) : WebSocketListen
 
     /** Fails whatever is still waiting; anything already completed keeps its result. */
     private fun failAll(error: Throwable) {
+        val currentTurn = synchronized(stateLock) {
+            if (terminalError == null) terminalError = error
+            turn
+        }
         ready.completeExceptionally(error)
-        turn.fail(error)
+        currentTurn?.fail(error)
         for ((_, response) in pendingRpc) {
             response.completeExceptionally(error)
         }
@@ -295,6 +560,10 @@ private class GatewayConnection(private val turn: GatewayTurn) : WebSocketListen
             .put("method", method)
             .put("params", params)
             .toString()
+
+    companion object {
+        const val MAX_FRAME_CHARS = 4 * 1024 * 1024
+    }
 }
 
 private fun uuid4Hex(): String = UUID.randomUUID().toString().replace("-", "")

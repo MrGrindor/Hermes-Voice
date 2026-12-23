@@ -134,7 +134,7 @@ internal object SignInNotifications {
 
     /** Posted directly, not through the service: the app is usually in the background by now. */
     fun postSuccess(context: Context, label: String) {
-        if (!Reminders.canPostNotifications(context)) return
+        if (!Reminders.notificationsAllowed(context)) return
         try {
             ensureResultChannel(context)
             val trimmed = label.trim()

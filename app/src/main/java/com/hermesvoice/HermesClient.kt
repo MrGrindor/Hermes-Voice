@@ -1,20 +1,34 @@
 package com.hermesvoice
 
+import android.content.Context
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.net.URLEncoder
+import kotlin.coroutines.CoroutineContext
 
-open class HermesException(message: String, cause: Throwable? = null) : Exception(message, cause)
+/**
+ * [mayHaveRun] marks a failure after the prompt may have reached the gateway: the turn may be running
+ * or have run there, so the same prompt must not be sent again without the user asking.
+ */
+open class HermesException(
+    message: String,
+    cause: Throwable? = null,
+    val mayHaveRun: Boolean = false,
+) : Exception(message, cause)
 
 data class TtsAudio(
     val bytes: ByteArray,
@@ -54,7 +68,7 @@ class HermesClient(
             val tokens = AuthSession.tokensFrom(json, previous = AuthSnapshot(baseUrl = baseUrl))
                 ?: throw HermesException("Server returned no access token")
             val job = currentCoroutineContext().job
-            val saved = settings.saveTokens(tokens) { stored ->
+            val saved = settings.saveTokensForNewSignIn(tokens) { stored ->
                 // Disconnect cancels this job before it signs out, so checking here (under the
                 // store's lock) means a cancelled sign-in can never come back after it.
                 job.ensureActive()
@@ -107,10 +121,27 @@ class HermesClient(
         decodeDataUrl(json.optNonNullString("data_url"))
     }
 
-    /** The gateway URL with a one-time ticket, both from the same server. */
-    private suspend fun fetchTicketedWsUrl(): String {
+    /**
+     * Fetches a one-time WebSocket ticket and returns a [SpeakStream] for `/api/audio/speak-stream`,
+     * or null when ticket/auth fails so the caller can fall back to `POST /api/audio/speak`.
+     */
+    internal suspend fun openSpeakStream(context: Context): SpeakStream? = withContext(Dispatchers.IO) {
+        try {
+            val (_, wsUrl) = fetchTicketedWsUrl(SPEAK_STREAM_WS_PATH)
+            SpeakStream(url = wsUrl, context = context.applicationContext ?: context)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** The server base URL and a ticketed WebSocket URL for [path] from the same server. */
+    private suspend fun fetchTicketedWsUrl(path: String = GATEWAY_WS_PATH): Pair<String, String> {
+        var httpBase = ""
         var wsBase = ""
         val body = executeAuthenticated(httpClient) { base, accessToken ->
+            httpBase = base
             wsBase = ServerUrl.toWebSocketBaseUrl(base)
             jsonRequest("$base/api/auth/ws-ticket", "{}", accessToken)
         }
@@ -120,23 +151,91 @@ class HermesClient(
         if (ticket.isEmpty()) {
             throw HermesException("Missing WebSocket ticket")
         }
-        return "$wsBase/api/ws?ticket=${URLEncoder.encode(ticket, "UTF-8")}"
+        return httpBase to ticketedWsUrl(wsBase, path, ticket)
     }
 
     // ---- Agent turn over the gateway WebSocket ---------------------------------------------
 
     /**
+     * Refreshes an expiring access token while listening and makes one small request, so that DNS,
+     * TCP and TLS are done and a pooled connection is ready. Only the refresh can fail.
+     */
+    suspend fun warmConnection() {
+        withContext(Dispatchers.IO) {
+            val auth = session.fresh()
+            try {
+                // Bounded: the turn's own preparation waits for this.
+                withTimeoutOrNull(WARM_REQUEST_TIMEOUT_MS) {
+                    val base = ServerUrl.requireSecureUrl(auth.baseUrl)
+                    httpClient.newCall(
+                        jsonRequest("$base/api/audio/voice-config", accessToken = auth.accessToken),
+                    ).awaitRaw()
+                }
+            } catch (e: Exception) {
+                rethrowIfCancelled(e)
+            }
+        }
+    }
+
+    /**
+     * Prepares a gateway socket while the user is speaking: fetches a ws-ticket, opens the socket,
+     * awaits `gateway.ready`, sends `client.capabilities`, and resumes any saved session. Never
+     * creates a new session. Closes/cancels anything opened and throws on failure.
+     */
+    internal suspend fun prepareTurn(): PreparedTurn = prepareOrCancel(Dispatchers.IO) {
+        val generation = settings.authGeneration()
+        val (baseUrl, wsUrl) = fetchTicketedWsUrl()
+        val wsRequest = Request.Builder().url(wsUrl).build()
+        gatewayTurns.prepare(wsRequest, baseUrl, generation)
+    }
+
+    /**
      * Sends [promptText] in the saved (or a new) gateway session and returns the final reply.
      * [onDelta] receives the accumulated streamed text so far; [onStatus] short status hints.
+     * [voiceTurn] tells the server the prompt was spoken; [onConnected] is called right before it is sent.
+     * When [prepared] is provided and still valid for the current auth/session, it is reused;
+     * otherwise it is closed and a fresh connection is opened. Ownership of [prepared] passes here.
+     * [onSessionSaved] is called for each change the turn itself makes to the saved session id.
      */
-    suspend fun runTurn(
+    internal suspend fun runTurn(
         promptText: String,
         onDelta: (String) -> Unit = {},
         onStatus: (String) -> Unit = {},
-    ): String = withContext(Dispatchers.IO) {
-        val wsRequest = Request.Builder().url(fetchTicketedWsUrl()).build()
-        gatewayTurns.run(wsRequest, promptText, onDelta, onStatus)
+        voiceTurn: Boolean = false,
+        onConnected: () -> Unit = {},
+        prepared: PreparedTurn? = null,
+        onSessionSaved: () -> Unit = {},
+    ): String {
+        try {
+            return withContext(Dispatchers.IO) {
+                val usablePrepared = prepared?.takeIf { isPreparedForCurrentAuth(it) }
+                if (prepared != null && usablePrepared == null) {
+                    prepared.close()
+                }
+                gatewayTurns.run(
+                    requestProvider = { Request.Builder().url(fetchTicketedWsUrl().second).build() },
+                    promptText = promptText,
+                    onDelta = onDelta,
+                    onStatus = onStatus,
+                    voiceTurn = voiceTurn,
+                    onConnected = onConnected,
+                    prepared = usablePrepared,
+                    onSessionSaved = onSessionSaved,
+                )
+            }
+        } finally {
+            // If cancelled before entering withContext(Dispatchers.IO), ownership never reached the runner.
+            prepared?.close()
+        }
     }
+
+    private fun isPreparedForCurrentAuth(prepared: PreparedTurn): Boolean =
+        isPreparedAuthValid(
+            preparedBaseUrl = prepared.baseUrl,
+            preparedGeneration = prepared.authGeneration,
+            currentAuth = settings.auth(),
+            currentGeneration = settings.authGeneration(),
+        )
 
     // ---- Tokens ----------------------------------------------------------------------------
 
@@ -227,7 +326,31 @@ class HermesClient(
         /** Shown when signed in but the server did not provide an account name. */
         const val DEFAULT_CONNECTION_LABEL = "Connected"
 
+        internal const val GATEWAY_WS_PATH = "/api/ws"
+        internal const val SPEAK_STREAM_WS_PATH = "/api/audio/speak-stream"
+
+        private const val WARM_REQUEST_TIMEOUT_MS = 2_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        internal fun ticketedWsUrl(wsBase: String, path: String, ticket: String): String =
+            "$wsBase$path?ticket=${URLEncoder.encode(ticket, "UTF-8")}"
+
+        internal fun isPreparedAuthValid(
+            preparedBaseUrl: String?,
+            preparedGeneration: Long?,
+            currentAuth: AuthSnapshot,
+            currentGeneration: Long,
+        ): Boolean {
+            if (preparedGeneration != null && preparedGeneration != currentGeneration) return false
+            val expectedBase = preparedBaseUrl ?: return true
+            if (currentAuth.accessToken.isBlank() && currentAuth.refreshToken.isBlank()) return false
+            val currentBase = try {
+                ServerUrl.requireSecureUrl(currentAuth.baseUrl)
+            } catch (_: Exception) {
+                return false
+            }
+            return currentBase == expectedBase
+        }
 
         internal fun extractError(code: Int, body: String, fallback: String): String {
             val json = parseJsonOrNull(body)
@@ -276,5 +399,106 @@ class HermesClient(
             "audio/aac", "audio/mp4" -> "m4a"
             else -> "mp3"
         }
+    }
+}
+
+/**
+ * Runs [prepare] in [context]. `withContext` throws its result away when the caller is cancelled at
+ * the end, so a turn prepared by then is dropped here instead of leaking its socket.
+ */
+internal suspend fun prepareOrCancel(
+    context: CoroutineContext,
+    prepare: suspend () -> PreparedTurn,
+): PreparedTurn {
+    var prepared: PreparedTurn? = null
+    try {
+        return withContext(context) {
+            prepare().also {
+                prepared = it
+                currentCoroutineContext().ensureActive()
+            }
+        }
+    } catch (e: Throwable) {
+        prepared?.cancel()
+        throw e
+    }
+}
+
+/**
+ * Owns a best-effort gateway preparation launched while the user is speaking. Preparation errors
+ * are swallowed so the turn falls back to connecting at submit. Either [awaitAndTake] transfers the
+ * [PreparedTurn] to [HermesClient.runTurn], or [close] cancels preparation and closes any unused socket.
+ */
+internal class TurnPreparation(
+    scope: CoroutineScope,
+    warm: suspend () -> Unit,
+    prepare: suspend () -> PreparedTurn,
+) {
+    constructor(scope: CoroutineScope, client: HermesClient) : this(
+        scope = scope,
+        warm = client::warmConnection,
+        prepare = client::prepareTurn,
+    )
+
+    private val lock = Any()
+    private var prepared: PreparedTurn? = null
+    private var closed = false
+
+    private val job: Job = scope.launch(Dispatchers.IO) {
+        val result = try {
+            warm()
+            prepare()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (result == null) return@launch
+        val discard = synchronized(lock) {
+            if (closed) {
+                true
+            } else {
+                prepared = result
+                false
+            }
+        }
+        if (discard) result.close()
+    }
+
+    /**
+     * Waits for in-flight preparation (if any) and transfers ownership of the prepared turn. One
+     * that takes longer than [timeoutMs] is given up, so the turn connects afresh.
+     */
+    suspend fun awaitAndTake(timeoutMs: Long = 3_000L): PreparedTurn? {
+        val finished = try {
+            withTimeoutOrNull(timeoutMs) {
+                job.join()
+                true
+            }
+        } catch (e: CancellationException) {
+            close()
+            throw e
+        }
+        if (finished == null) {
+            close()
+            return null
+        }
+        return synchronized(lock) {
+            val current = prepared
+            prepared = null
+            current
+        }
+    }
+
+    /** Cancels in-flight preparation and gracefully closes any unused prepared socket. */
+    fun close() {
+        val toClose = synchronized(lock) {
+            closed = true
+            val current = prepared
+            prepared = null
+            current
+        }
+        job.cancel()
+        toClose?.close()
     }
 }

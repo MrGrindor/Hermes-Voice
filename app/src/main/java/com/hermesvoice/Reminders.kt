@@ -31,12 +31,15 @@ object Reminders {
 
     fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(6)
 
+    /** Stores and arms a reminder. False means that nothing was set: the list is full or arming failed. */
     fun schedule(context: Context, id: String, text: String, triggerAt: Long): Boolean {
         val appContext = context.applicationContext
         return store(appContext).add(ReminderEntry(id = id, text = clampText(text), triggerAt = triggerAt)) {
             scheduleAlarm(appContext, id, triggerAt)
         }
     }
+
+    fun isFull(context: Context): Boolean = store(context.applicationContext).all().size >= MAX_REMINDERS
 
     fun cancelAll(context: Context): Int {
         val appContext = context.applicationContext
@@ -63,7 +66,14 @@ object Reminders {
         }
     }
 
+    /** Whether a reminder that goes off can be seen: [notificationsAllowed] and its channel is on. */
     fun canPostNotifications(context: Context): Boolean {
+        ensureChannel(context)
+        return canShowReminders(notificationsAllowed(context), context.isChannelEnabled(CHANNEL_ID))
+    }
+
+    /** Whether the app may post notifications at all; each kind also has a channel of its own. */
+    fun notificationsAllowed(context: Context): Boolean {
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             context.hasPermission(Manifest.permission.POST_NOTIFICATIONS)
@@ -92,9 +102,15 @@ object Reminders {
         manager.createNotificationChannel(channel)
     }
 
-    private fun scheduleAlarm(context: Context, id: String, triggerAt: Long) {
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        alarmManager.setExactOrInexact(triggerAt, reminderPendingIntent(context, id))
+    private fun scheduleAlarm(context: Context, id: String, triggerAt: Long): Boolean {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+        return try {
+            alarmManager.setExactOrInexact(triggerAt, reminderPendingIntent(context, id))
+            true
+        } catch (e: RuntimeException) {
+            Log.w(LOG_TAG, "arming a reminder failed: ${e.message}")
+            false
+        }
     }
 
     private fun reminderPendingIntent(context: Context, id: String): PendingIntent {
@@ -108,6 +124,13 @@ object Reminders {
         )
     }
 }
+
+internal fun canShowReminders(notificationsAllowed: Boolean, channelEnabled: Boolean): Boolean =
+    notificationsAllowed && channelEnabled
+
+/** The result of a reminder that was armed; [set] is only plain success when it [canShow]. */
+internal fun reminderSetResult(set: String, canShow: Boolean): ActionResult =
+    if (canShow) ActionResult(set, done = true) else ActionResult("$set · notifications off", done = false)
 
 /** Exact alarm when allowed (Android 12+ may deny it), otherwise an inexact idle-safe one. */
 internal fun AlarmManager.setExactOrInexact(triggerAt: Long, operation: PendingIntent) {
@@ -153,7 +176,6 @@ class ReminderReceiver : BroadcastReceiver() {
         val entry = Reminders.removeById(context, id) ?: return
         if (!Reminders.canPostNotifications(context)) return
 
-        Reminders.ensureChannel(context)
         val contentIntent = PendingIntent.getActivity(
             context,
             id.hashCode(),

@@ -60,6 +60,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -107,7 +108,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         viewModel.settingsStore.clearLegacyAuthKeys()
-        Rearming.onAppStart(applicationContext)
         if (savedInstanceState == null) {
             updateAssistState(intent)
         } else {
@@ -149,6 +149,8 @@ class MainActivity : ComponentActivity() {
 
         // Any user interaction cancels the post-reply auto-dismiss of an assist launch.
         var autoDismissCancelled by remember { mutableStateOf(false) }
+        // A draft must not be thrown away by it either, nor by the reset after a later exchange.
+        var typing by remember { mutableStateOf(false) }
         fun userAction(action: () -> Unit): () -> Unit = {
             autoDismissCancelled = true
             action()
@@ -206,11 +208,13 @@ class MainActivity : ComponentActivity() {
             state.phase,
             launchedFromAssist,
             autoDismissCancelled,
+            typing,
         ) {
             if (launchedFromAssist &&
                 state.hasExchangeSinceAssistLaunch &&
                 state.phase == VoicePhase.Idle &&
-                !autoDismissCancelled
+                !autoDismissCancelled &&
+                !typing
             ) {
                 delay(AUTO_DISMISS_DELAY_MS)
                 finish()
@@ -223,6 +227,7 @@ class MainActivity : ComponentActivity() {
             prefill = prefillPrompt,
             onPrefillConsumed = userAction { prefillPromptState.value = null },
             onUserInteraction = { autoDismissCancelled = true },
+            onTypingChanged = { typing = it },
             onDismiss = {
                 viewModel.cancelActiveWork()
                 finish()
@@ -284,6 +289,7 @@ private fun AssistantOverlay(
     prefill: String?,
     onPrefillConsumed: () -> Unit,
     onUserInteraction: () -> Unit,
+    onTypingChanged: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     onNewConversation: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -293,6 +299,11 @@ private fun AssistantOverlay(
     onRetry: () -> Unit,
 ) {
     var inputText by remember { mutableStateOf("") }
+    var inputFocused by remember { mutableStateOf(false) }
+
+    // The text field has the focus or holds an unsent draft.
+    val typing = inputFocused || inputText.isNotEmpty()
+    LaunchedEffect(typing) { onTypingChanged(typing) }
 
     LaunchedEffect(prefill) {
         if (!prefill.isNullOrBlank()) {
@@ -384,6 +395,7 @@ private fun AssistantOverlay(
                         onUserInteraction()
                         inputText = it
                     },
+                    onFocusChange = { inputFocused = it },
                     onMicClick = onMicClick,
                     onSend = { text ->
                         inputText = ""
@@ -575,6 +587,7 @@ private fun InputRow(
     isListening: Boolean,
     inputText: String,
     onInputChange: (String) -> Unit,
+    onFocusChange: (Boolean) -> Unit,
     onMicClick: () -> Unit,
     onSend: (String) -> Unit,
 ) {
@@ -622,7 +635,9 @@ private fun InputRow(
         OutlinedTextField(
             value = inputText,
             onValueChange = onInputChange,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .onFocusChanged { onFocusChange(it.isFocused) },
             singleLine = true,
             placeholder = { Text(stringResource(R.string.type_instead)) },
             shape = RoundedCornerShape(24.dp),

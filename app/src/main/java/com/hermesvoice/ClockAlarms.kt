@@ -18,10 +18,10 @@ import java.text.DateFormat
 import java.util.Date
 
 /**
- * Timers and alarms kept by the app itself, like [Reminders]: the system clock app can only be asked
- * through an activity launch, which Android silently blocks while the app is in the background
- * (e.g. when the request came from the car screen). [ClockStore] owns the list, AlarmManager fires
- * into [ClockReceiver].
+ * Timers and alarms kept by the app itself, like [Reminders]: the fallback for when the system Clock
+ * app cannot be used. That one can only be asked through an activity launch, which Android silently
+ * blocks while the app is in the background (e.g. when the request came from the car screen) without
+ * "Display over other apps". [ClockStore] owns the list, AlarmManager fires into [ClockReceiver].
  */
 internal object ClockAlarms {
     const val ACTION_FIRE = "com.hermesvoice.action.CLOCK_FIRE"
@@ -51,7 +51,7 @@ internal object ClockAlarms {
     /** Whether a timer or alarm that goes off can be seen and heard. */
     fun canRing(context: Context): Boolean {
         ensureChannels(context)
-        return Reminders.canPostNotifications(context) && context.isChannelEnabled(CHANNEL_RINGING)
+        return Reminders.notificationsAllowed(context) && context.isChannelEnabled(CHANNEL_RINGING)
     }
 
     /** The alarm of [id] went off. */
@@ -87,7 +87,7 @@ internal object ClockAlarms {
         val operation = broadcast(context, ACTION_FIRE, entry.id)
         val armed = (entry.kind == ClockKind.ALARM && setAlarmClock(context, alarmManager, alarmAt, operation)) ||
             setAlarm(alarmManager, alarmAt, operation)
-        if (armed && entry.kind == ClockKind.TIMER && Reminders.canPostNotifications(context)) {
+        if (armed && entry.kind == ClockKind.TIMER && Reminders.notificationsAllowed(context)) {
             ensureChannels(context)
             post(context, runningTag(entry.id), runningNotification(context, entry))
         }

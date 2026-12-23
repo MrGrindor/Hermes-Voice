@@ -43,8 +43,13 @@ object ServerUrl {
         return normalized
     }
 
+    /**
+     * [normalizeBaseUrl] plus the rules for a server to connect to: scheme, host, optional port and
+     * path only, and no plain http:// to a public host.
+     */
     fun requireSecureUrl(raw: String): String {
         val normalized = normalizeBaseUrl(raw)
+        requirePlainServerUrl(URI(normalized))
         if (normalized.startsWith("http://")) {
             val host = hostOrNull(normalized).orEmpty()
             if (!isPrivateHost(host)) {
@@ -54,6 +59,23 @@ object ServerUrl {
             }
         }
         return normalized
+    }
+
+    /** The messages leave the URL out: user info may contain a password. */
+    private fun requirePlainServerUrl(uri: URI) {
+        if (uri.rawAuthority.orEmpty().contains('@')) {
+            throw IllegalArgumentException("Server URL must not contain a user name or password")
+        }
+        if (uri.rawQuery != null || uri.rawFragment != null) {
+            throw IllegalArgumentException("Server URL must not contain ? or #")
+        }
+        // Some parsers read such octets as octal, so the address would be ambiguous.
+        val octets = uri.host.orEmpty().trimEnd('.').split('.')
+        if (octets.size == 4 && octets.all { octet -> octet.isNotEmpty() && octet.all { it in '0'..'9' } } &&
+            octets.any { it.length > 1 && it.startsWith('0') }
+        ) {
+            throw IllegalArgumentException("IP address in server URL must not have leading zeros")
+        }
     }
 
     fun toWebSocketBaseUrl(baseUrl: String): String {
@@ -187,7 +209,13 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
     var autoListen: Boolean by booleanPref(KEY_AUTO_LISTEN, false)
 
     // App state.
-    override var sessionId: String by stringPref(KEY_SESSION_ID)
+    override var sessionId: String
+        get() = synchronized(authLock) { prefs.getString(KEY_SESSION_ID, "") ?: "" }
+        set(value) {
+            synchronized(authLock) {
+                prefs.edit().putString(KEY_SESSION_ID, value).apply()
+            }
+        }
     var remindersJson: String by stringPref(KEY_REMINDERS, "[]")
     var clockJson: String by stringPref(KEY_CLOCK, "[]")
     var askedNotificationPermission: Boolean by booleanPref(KEY_ASKED_NOTIFICATIONS, false)
@@ -198,8 +226,36 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
     val isConfigured: Boolean
         get() = auth().run { baseUrl.isNotBlank() && (accessToken.isNotBlank() || refreshToken.isNotBlank()) }
 
+    /**
+     * Forgets the conversation. Always counts as a new one, even when no id was stored yet: the
+     * first turn of a conversation may be about to store its own.
+     */
     override fun clearSession() {
-        sessionId = ""
+        synchronized(authLock) {
+            sessionGenerationCounter++
+            prefs.edit().putString(KEY_SESSION_ID, "").apply()
+        }
+    }
+
+    override fun compareAndSetSession(expected: String, newValue: String): Boolean =
+        synchronized(authLock) {
+            val current = prefs.getString(KEY_SESSION_ID, "") ?: ""
+            if (current != expected) return false
+            if (newValue != current) {
+                sessionGenerationCounter++
+                prefs.edit().putString(KEY_SESSION_ID, newValue).apply()
+            }
+            true
+        }
+
+    override fun sessionGeneration(): Long = synchronized(authLock) { sessionGenerationCounter }
+
+    fun authGeneration(): Long = synchronized(authLock) { authGenerationCounter }
+
+    fun noteNewSignIn() {
+        synchronized(authLock) {
+            authGenerationCounter++
+        }
     }
 
     override fun auth(): AuthSnapshot = synchronized(authLock) {
@@ -219,7 +275,19 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
         putLong(KEY_TOKEN_EXPIRES_AT, tokens.expiresAt)
     }
 
-    override fun clearAuth(onlyIf: (AuthSnapshot) -> Boolean): Boolean = editAuthIf(onlyIf) { removeAuth() }
+    /** Saves the tokens of a fresh sign-in; the auth generation bumps in the same locked edit. */
+    fun saveTokensForNewSignIn(tokens: AuthSnapshot, onlyIf: (AuthSnapshot) -> Boolean): Boolean = editAuthIf(onlyIf) {
+        putString(KEY_ACCESS_TOKEN, tokens.accessToken)
+        putString(KEY_REFRESH_TOKEN, tokens.refreshToken)
+        putString(KEY_TOKEN_PROVIDER, tokens.provider)
+        putLong(KEY_TOKEN_EXPIRES_AT, tokens.expiresAt)
+        authGenerationCounter++
+    }
+
+    override fun clearAuth(onlyIf: (AuthSnapshot) -> Boolean): Boolean = editAuthIf(onlyIf) {
+        removeAuth()
+        authGenerationCounter++
+    }
 
     /** Signs out on this device. */
     fun clearAuth() {
@@ -230,14 +298,20 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
         putString(KEY_ACCOUNT_LABEL, label)
     }
 
+    /** Whether [changeServer] with [url] would end a sign-in. */
+    fun changingServerSignsOut(url: String): Boolean = hasAuth && auth().baseUrl != cleanServerUrl(url)
+
     /** Stores the server URL; a different server also signs out (tokens belong to the old one). */
     fun changeServer(url: String) {
-        val cleaned = url.trim().trimEnd('/')
+        val cleaned = cleanServerUrl(url)
         editAuthIf({ it.baseUrl != cleaned }) {
             removeAuth()
             putString(KEY_BASE_URL, cleaned)
+            authGenerationCounter++
         }
     }
+
+    private fun cleanServerUrl(url: String): String = url.trim().trimEnd('/')
 
     private fun editAuthIf(
         onlyIf: (AuthSnapshot) -> Boolean,
@@ -248,7 +322,9 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
         true
     }
 
+    /** Signing out also ends the conversation. */
     private fun SharedPreferences.Editor.removeAuth() {
+        sessionGenerationCounter++
         remove(KEY_ACCESS_TOKEN)
         remove(KEY_REFRESH_TOKEN)
         remove(KEY_TOKEN_PROVIDER)
@@ -294,6 +370,8 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
     companion object {
         /** Process-wide, like the preferences file: every [SettingsStore] shares it. */
         private val authLock = Any()
+        private var authGenerationCounter = 0L
+        private var sessionGenerationCounter = 0L
 
         // Stored preference names/keys: never rename (existing installs would lose their session).
         const val PREFS_NAME = "hermes_voice"

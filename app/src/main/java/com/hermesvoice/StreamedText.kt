@@ -12,10 +12,21 @@ internal class StreamedText(private val showIntervalMs: Long = 50L) {
     private val appended = Channel<Unit>(Channel.CONFLATED)
     private var shownLength = 0
 
+    /** Adds [chunk]; whatever goes beyond [MAX_CHARS] in total is ignored. */
     fun append(chunk: String) {
         if (chunk.isEmpty()) return
-        synchronized(text) { text.append(chunk) }
+        synchronized(text) {
+            val room = MAX_CHARS - text.length
+            if (room <= 0) return
+            text.append(chunk, 0, minOf(room, chunk.length))
+        }
         appended.trySend(Unit)
+    }
+
+    /** Separates two segments of the reply (e.g. around a tool call) that have no space between them. */
+    fun segmentBreak() {
+        val needed = synchronized(text) { text.isNotEmpty() && !text.last().isWhitespace() }
+        if (needed) append(" ")
     }
 
     /** Passes the text so far to [show] whenever it has grown, once per interval, until cancelled. */
@@ -37,4 +48,8 @@ internal class StreamedText(private val showIntervalMs: Long = 50L) {
     }
 
     override fun toString(): String = synchronized(text) { text.toString() }
+
+    companion object {
+        const val MAX_CHARS = 200_000
+    }
 }

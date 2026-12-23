@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -28,6 +29,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -87,6 +89,11 @@ class SettingsActivity : ComponentActivity() {
                     },
                     onClose = { finish() },
                     onOpenAppPermissions = { startActivity(appDetailsSettingsIntent()) },
+                    onOpenOverlaySettings = {
+                        startActivity(
+                            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")),
+                        )
+                    },
                 )
             }
         }
@@ -127,6 +134,7 @@ private fun SettingsScreen(
     onOpenBrowser: (String) -> Unit,
     onClose: () -> Unit,
     onOpenAppPermissions: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val authState by NativeAuthFlow.state.collectAsStateWithLifecycle()
@@ -146,6 +154,11 @@ private fun SettingsScreen(
 
     // The switch only ever shows what the service reports, never what was asked of it.
     val carMicOn by CarMicService.activeState.collectAsStateWithLifecycle()
+
+    var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(appContext)) }
+
+    /** Applies a server change that signs out; set while the user is asked to confirm it. */
+    var pendingServerChange by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     fun showStatus(text: String, kind: StatusKind) {
         status = StatusMessage(text, kind)
@@ -171,6 +184,7 @@ private fun SettingsScreen(
 
     LaunchedEffect(resumeSeq) {
         syncConnectionState()
+        canDrawOverlays = Settings.canDrawOverlays(appContext)
     }
 
     LaunchedEffect(authState) {
@@ -194,10 +208,11 @@ private fun SettingsScreen(
     }
 
     /**
-     * Saves the form. Changing the base URL signs out (tokens belong to the old server).
-     * Returns false (and shows why) when the URL is rejected by the URL policy.
+     * Saves the form, then calls [onSaved]. Changing the base URL signs out (tokens belong to the
+     * old server), so that is confirmed first; nothing happens when the user cancels, or when the
+     * URL is rejected by the URL policy (the status shows why).
      */
-    fun persistSettings(requireValidUrl: Boolean): Boolean {
+    fun persistSettings(requireValidUrl: Boolean, onSaved: () -> Unit) {
         val rawUrl = baseUrlInput.trim()
         val normalized = if (rawUrl.isEmpty() && !requireValidUrl) {
             ""
@@ -206,21 +221,27 @@ private fun SettingsScreen(
                 ServerUrl.requireSecureUrl(rawUrl)
             } catch (e: IllegalArgumentException) {
                 showStatus(e.message ?: "Invalid server URL", StatusKind.Error)
-                return false
+                return
             }
         }
 
-        settingsStore.changeServer(normalized)
-        settingsStore.speakReplies = speakReplies
-        settingsStore.autoListen = autoListen
-        baseUrlInput = normalized
-        syncConnectionState()
-        return true
+        fun apply() {
+            settingsStore.changeServer(normalized)
+            settingsStore.speakReplies = speakReplies
+            settingsStore.autoListen = autoListen
+            baseUrlInput = normalized
+            syncConnectionState()
+            onSaved()
+        }
+
+        if (settingsStore.changingServerSignsOut(normalized)) {
+            pendingServerChange = ::apply
+        } else {
+            apply()
+        }
     }
 
-    fun connect() {
-        Log.i(LOG_TAG, "Settings: Connect tapped")
-        if (!persistSettings(requireValidUrl = true)) return
+    fun startSignIn() {
         status = null
         // Checked before anything starts: without a browser there is no sign-in to wait for.
         if (!canOpenBrowser(settingsStore.baseUrl)) {
@@ -245,6 +266,11 @@ private fun SettingsScreen(
         }
     }
 
+    fun connect() {
+        Log.i(LOG_TAG, "Settings: Connect tapped")
+        persistSettings(requireValidUrl = true, onSaved = ::startSignIn)
+    }
+
     fun disconnect() {
         NativeAuthFlow.cancel(appContext)
         settingsStore.clearAuth()
@@ -258,8 +284,7 @@ private fun SettingsScreen(
         showStatus("Sign-in cancelled", StatusKind.Neutral)
     }
 
-    fun testConnection() {
-        if (!persistSettings(requireValidUrl = true)) return
+    fun runConnectionTest() {
         if (!settingsStore.hasAuth) return
         testing = true
         showStatus("Testing connection…", StatusKind.Neutral)
@@ -279,6 +304,10 @@ private fun SettingsScreen(
         }
     }
 
+    fun testConnection() {
+        persistSettings(requireValidUrl = true, onSaved = ::runConnectionTest)
+    }
+
     fun onCarMicToggled(want: Boolean) {
         when {
             !want -> CarMicService.stop(appContext)
@@ -286,6 +315,24 @@ private fun SettingsScreen(
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             else -> startCarMic()
         }
+    }
+
+    fun allowOverlays() {
+        try {
+            onOpenOverlaySettings()
+        } catch (_: ActivityNotFoundException) {
+            showStatus("Could not open the \"Display over other apps\" settings", StatusKind.Error)
+        }
+    }
+
+    pendingServerChange?.let { change ->
+        ServerChangeDialog(
+            onConfirm = {
+                pendingServerChange = null
+                change()
+            },
+            onCancel = { pendingServerChange = null },
+        )
     }
 
     Scaffold(
@@ -344,13 +391,19 @@ private fun SettingsScreen(
                 title = "Speak replies",
                 subtitle = "Read Hermes replies aloud with TTS",
                 checked = speakReplies,
-                onCheckedChange = { speakReplies = it },
+                onCheckedChange = {
+                    speakReplies = it
+                    settingsStore.speakReplies = it
+                },
             )
             SwitchRow(
                 title = "Listen automatically",
                 subtitle = "Start recording when opened via the assistant gesture",
                 checked = autoListen,
-                onCheckedChange = { autoListen = it },
+                onCheckedChange = {
+                    autoListen = it
+                    settingsStore.autoListen = it
+                },
             )
             SwitchRow(
                 title = "Car mic",
@@ -358,6 +411,7 @@ private fun SettingsScreen(
                 checked = carMicOn,
                 onCheckedChange = ::onCarMicToggled,
             )
+            ClockAppSection(canDrawOverlays = canDrawOverlays, onAllow = ::allowOverlays)
 
             Spacer(modifier = Modifier.height(4.dp))
 
@@ -366,11 +420,7 @@ private fun SettingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 OutlinedButton(
-                    onClick = {
-                        if (persistSettings(requireValidUrl = false)) {
-                            onClose()
-                        }
-                    },
+                    onClick = { persistSettings(requireValidUrl = false, onSaved = onClose) },
                     enabled = !busy,
                     modifier = Modifier.weight(1f),
                 ) {
@@ -406,6 +456,20 @@ private fun SettingsScreen(
             }
         }
     }
+}
+
+@Composable
+private fun ServerChangeDialog(onConfirm: () -> Unit, onCancel: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        text = { Text("Changing the server signs you out. Continue?") },
+        confirmButton = {
+            TextButton(onClick = onConfirm) { Text("Change server") }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel) { Text("Cancel") }
+        },
+    )
 }
 
 /** Base URL input with live feedback from the URL policy (https, or http only on private LAN). */
@@ -607,5 +671,34 @@ private fun SwitchRow(
             checked = checked,
             onCheckedChange = onCheckedChange,
         )
+    }
+}
+
+/** Where timers and alarms go, and the permission the car path needs for it. */
+@Composable
+private fun ClockAppSection(canDrawOverlays: Boolean, onAllow: () -> Unit) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = "Timers in Clock app",
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onBackground,
+        )
+        Text(
+            text = "Timers and alarms go to your Clock app when it is available; otherwise Hermes Voice keeps its own timer. From the car, Android also needs \"Display over other apps\" for Hermes Voice.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        if (canDrawOverlays) {
+            Text(
+                text = "Allowed — car timers use the Clock app",
+                style = MaterialTheme.typography.bodyMedium,
+                color = ConnectedGreen,
+            )
+        } else {
+            OutlinedButton(onClick = onAllow, modifier = Modifier.fillMaxWidth()) {
+                Text("Allow from the car (Display over other apps)")
+            }
+        }
     }
 }

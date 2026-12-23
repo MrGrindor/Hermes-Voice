@@ -39,6 +39,52 @@ class RecordingControlTest {
     }
 
     @Test
+    fun aStopListenerIsCalledOnceOnRequest() {
+        val stop = StopToken()
+        var calls = 0
+        stop.onStop { calls++ }
+        assertEquals(0, calls)
+        stop.request()
+        assertEquals(1, calls)
+        stop.request()
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun aListenerAddedAfterTheRequestIsCalledAtOnce() {
+        val stop = StopToken()
+        stop.request()
+        var calls = 0
+        stop.onStop { calls++ }
+        assertEquals(1, calls)
+        stop.request()
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun eachRegistrationFiresOnceEvenForTheSameAction() {
+        val stop = StopToken()
+        var calls = 0
+        val action: () -> Unit = { calls++ }
+        stop.onStop(action)
+        stop.onStop(action)
+        stop.request()
+        stop.request()
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun aFailingListenerReachesNeitherTheCallerNorTheOthers() {
+        val stop = StopToken()
+        var called = false
+        stop.onStop { error("host gone") }
+        stop.onStop { called = true }
+        stop.request()
+        assertTrue(called)
+        assertTrue(stop.isRequested)
+    }
+
+    @Test
     fun cancellingUnblocksABlockedRead() = runBlocking {
         val reading = CompletableDeferred<Unit>()
         val stopped = CountDownLatch(1)

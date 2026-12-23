@@ -13,11 +13,16 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 class HermesVoiceApp : Application() {
     override fun onCreate() {
         super.onCreate()
         registerActivityLifecycleCallbacks(AppVisibility)
+        // Here, not in an activity: after a force-stop the car or Settings may be all that is used.
+        Rearming.onAppStart(this)
+        val startedAtMs = System.currentTimeMillis()
+        thread(name = "speech-cleanup") { deleteStaleSpeechFiles(cacheDir, startedAtMs) }
     }
 }
 
@@ -74,6 +79,19 @@ internal fun launchOrOffer(
     else -> ActionResult("Open Hermes Voice on the phone to ${texts.task} · notifications off", false)
 }
 
+/**
+ * Whether Android lets us open the Clock app: from the screen, or from the background (car) with
+ * "Display over other apps". A blocked launch does not throw, so this has to be known beforehand.
+ */
+internal fun clockLaunchAllowed(visible: Boolean, canDrawOverlays: Boolean): Boolean = visible || canDrawOverlays
+
+/**
+ * Whether [pkg], the package an implicit intent resolved to, is the system's "Open with" chooser (or
+ * nothing at all) rather than an app that handles the intent.
+ */
+internal fun isChooserPackage(pkg: String?): Boolean =
+    pkg.isNullOrBlank() || pkg == "android" || pkg == "com.android.internal.app"
+
 internal object ActivityLaunch {
     private const val CHANNEL_ID = "phone_actions"
     private const val NOTIFICATION_ID = 1
@@ -97,7 +115,7 @@ internal object ActivityLaunch {
 
     private fun postTapToRun(context: Context, intent: Intent, text: String): Boolean {
         ensureChannel(context)
-        if (!Reminders.canPostNotifications(context) || !context.isChannelEnabled(CHANNEL_ID)) return false
+        if (!Reminders.notificationsAllowed(context) || !context.isChannelEnabled(CHANNEL_ID)) return false
         val tap = PendingIntent.getActivity(
             context,
             text.hashCode(),

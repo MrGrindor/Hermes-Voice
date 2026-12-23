@@ -2,6 +2,7 @@ package com.hermesvoice
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -93,6 +94,49 @@ class VoiceEndpointerTest {
         // Now needs a full 1200 ms of silence again
         repeat(11) { assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(silentFrame)) }
         assertEquals(VoiceEndpointer.Decision.DONE, ep.onFrame(silentFrame))
+    }
+
+    @Test
+    fun theFrameThatDetectedSpeechIsRememberedOnce() {
+        val ep = VoiceEndpointer()
+        repeat(10) { ep.onFrame(silentFrame) }
+        repeat(2) { ep.onFrame(speechFrame) }
+        assertNull(ep.speechDetectedAtIndex)
+        ep.onFrame(speechFrame)
+        assertEquals(12, ep.speechDetectedAtIndex)
+        repeat(5) { ep.onFrame(silentFrame) }
+        repeat(5) { ep.onFrame(speechFrame) }
+        assertEquals(12, ep.speechDetectedAtIndex)
+    }
+
+    @Test
+    fun aShortUtteranceIsDetectedAtTheFrameThatEndsIt() {
+        val ep = VoiceEndpointer(adaptiveLevel = AdaptiveSpeechLevel())
+        repeat(10) { ep.onFrame(frameOf(20)) }
+        repeat(3) { ep.onFrame(speechFrame) } // loud but flat: only its end settles it
+        assertNull(ep.speechDetectedAtIndex)
+        ep.onFrame(frameOf(20))
+        assertEquals(13, ep.speechDetectedAtIndex)
+    }
+
+    @Test
+    fun onlyTheDurationLimitCountsAsEndedAtMaxDuration() {
+        val onSilence = VoiceEndpointer()
+        repeat(5) { onSilence.onFrame(speechFrame) }
+        repeat(11) { onSilence.onFrame(silentFrame) }
+        assertEquals(VoiceEndpointer.Decision.DONE, onSilence.onFrame(silentFrame))
+        assertFalse(onSilence.endedAtMaxDuration)
+
+        val atLimit = VoiceEndpointer()
+        repeat(149) { atLimit.onFrame(speechFrame) }
+        assertFalse(atLimit.endedAtMaxDuration)
+        assertEquals(VoiceEndpointer.Decision.DONE, atLimit.onFrame(speechFrame))
+        assertTrue(atLimit.endedAtMaxDuration)
+
+        val nothingSaid = VoiceEndpointer(noSpeechTimeoutMs = 1_000L, maxDurationMs = 1_000L)
+        repeat(9) { nothingSaid.onFrame(silentFrame) }
+        assertEquals(VoiceEndpointer.Decision.NO_SPEECH_TIMEOUT, nothingSaid.onFrame(silentFrame))
+        assertFalse(nothingSaid.endedAtMaxDuration)
     }
 
     @Test

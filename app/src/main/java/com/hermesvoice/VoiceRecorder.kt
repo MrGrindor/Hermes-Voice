@@ -77,7 +77,8 @@ class VoiceRecorder(private val context: Context) {
             return RecordingResult.Error("Could not start microphone")
         }
 
-        val endpointer = VoiceEndpointer(adaptiveLevel = AdaptiveSpeechLevel())
+        val level = AdaptiveSpeechLevel()
+        val endpointer = VoiceEndpointer(adaptiveLevel = level, silenceToStopMs = SILENCE_TO_STOP_MS)
         val assembler = PcmFrameAssembler(CHUNK_SAMPLES)
         val chunks = ArrayList<ShortArray>()
         var totalSamples = 0
@@ -94,7 +95,7 @@ class VoiceRecorder(private val context: Context) {
         fun finishOnStopRequest(): RecordingResult {
             flushRemainder()
             return if (totalSamples > 0) {
-                RecordingResult.Recorded(flatten(chunks, totalSamples))
+                RecordingResult.Recorded(flatten(chunks))
             } else {
                 RecordingResult.NoSpeech
             }
@@ -137,7 +138,17 @@ class VoiceRecorder(private val context: Context) {
                         VoiceEndpointer.Decision.CONTINUE -> Unit
                         VoiceEndpointer.Decision.DONE -> {
                             flushRemainder()
-                            return RecordingResult.Recorded(flatten(chunks, totalSamples))
+                            // DONE is only decided after speech was detected.
+                            return RecordingResult.Recorded(
+                                flatten(
+                                    PcmTrim.trimFrames(
+                                        chunks,
+                                        thresholdRms = level.releaseThresholdRms,
+                                        speechDetectedIndex = endpointer.speechDetectedAtIndex,
+                                        endedOnSilence = !endpointer.endedAtMaxDuration,
+                                    ),
+                                ),
+                            )
                         }
                         VoiceEndpointer.Decision.NO_SPEECH_TIMEOUT -> {
                             flushRemainder()
@@ -176,8 +187,8 @@ class VoiceRecorder(private val context: Context) {
         }
     }
 
-    private fun flatten(chunks: List<ShortArray>, totalSamples: Int): ShortArray {
-        val out = ShortArray(totalSamples)
+    private fun flatten(chunks: List<ShortArray>): ShortArray {
+        val out = ShortArray(chunks.sumOf { it.size })
         var offset = 0
         for (chunk in chunks) {
             chunk.copyInto(out, offset)
@@ -189,6 +200,9 @@ class VoiceRecorder(private val context: Context) {
     companion object {
         const val SAMPLE_RATE = 16000
         const val CHUNK_SAMPLES = 1600 // 100 ms at 16 kHz
+
+        /** Shorter than the class default: the wait after the last word is felt on every turn. */
+        private const val SILENCE_TO_STOP_MS = 750L
 
         /** Process-wide: the phone app and the car screen's fallback share the one microphone. */
         private val micGate = MicGate()

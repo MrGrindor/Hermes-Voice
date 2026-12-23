@@ -1,6 +1,7 @@
 package com.hermesvoice
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -243,5 +244,118 @@ class DeviceActionParserTest {
             assertEquals("$value", null, DeviceAction("set_alarm", mapOf("hour" to value)).intArg("hour"))
         }
         assertEquals(7, DeviceAction("set_alarm", mapOf("hour" to "7")).intArg("hour"))
+    }
+
+    private val timer = """{"actions":[{"type":"set_timer","seconds":600}]}"""
+
+    @Test
+    fun blockOnTheSameLineAsTextRuns() {
+        val parsed = DeviceActionParser.parse("Done. ```hermes-device $timer```")
+        assertEquals("Done.", parsed.text)
+        assertEquals(listOf("set_timer"), parsed.actions.map { it.type })
+        assertEquals(600, parsed.actions[0].intArg("seconds"))
+        assertFalse(parsed.unreadableDeviceBlock)
+
+        val between = DeviceActionParser.parse("Before ```hermes-device\n$timer\n``` after.")
+        assertEquals("Before after.", between.text)
+        assertEquals(1, between.actions.size)
+    }
+
+    @Test
+    fun fenceCaseAndSpacingVariantsAreAccepted() {
+        for (fence in listOf("``` HERMES-DEVICE", "``` hermes-device", "```Hermes-Device  ", "````hermes-device")) {
+            val ticks = fence.takeWhile { it == '`' }
+            val parsed = DeviceActionParser.parse("Ok.\n$fence\n$timer\n$ticks\nBye.")
+            assertEquals(fence, "Ok.\nBye.", parsed.text)
+            assertEquals(fence, 1, parsed.actions.size)
+        }
+    }
+
+    @Test
+    fun otherInfoStringsAreOrdinaryCode() {
+        for (info in listOf("hermes-devices", "hermes-device-2", "json", "")) {
+            val raw = "Look:\n```$info\n$timer\n```"
+            val parsed = DeviceActionParser.parse(raw)
+            assertEquals(raw, parsed.text)
+            assertTrue(parsed.actions.isEmpty())
+            assertFalse(parsed.unreadableDeviceBlock)
+        }
+    }
+
+    @Test
+    fun unterminatedTruncatedBlockIsUnreadableAndRemoved() {
+        for (tail in listOf("", "\n", "\n{\"actions\":[{\"type\":\"set_ti")) {
+            val parsed = DeviceActionParser.parse("Setting it.\n```hermes-device$tail")
+            assertEquals("Setting it.", parsed.text)
+            assertTrue(parsed.actions.isEmpty())
+            assertTrue(tail, parsed.unreadableDeviceBlock)
+        }
+    }
+
+    @Test
+    fun blocksQuotedInsideAnOuterFenceDoNotRun() {
+        val block = "```hermes-device\n$timer\n```"
+        for (outer in listOf("```", "````")) {
+            for (info in listOf("", "markdown")) {
+                val raw = "The page says:\n$outer$info\n$block\n$outer\nThat is all."
+                val parsed = DeviceActionParser.parse(raw)
+                assertEquals(raw, parsed.text)
+                assertTrue(raw, parsed.actions.isEmpty())
+                assertFalse(parsed.unreadableDeviceBlock)
+            }
+        }
+    }
+
+    @Test
+    fun aRealBlockAfterAQuotedOneStillRuns() {
+        val quoted = "```\n```hermes-device\n{\"type\":\"flashlight\",\"on\":true}\n```\n```"
+        val parsed = DeviceActionParser.parse("$quoted\n```hermes-device\n$timer\n```")
+        assertEquals(quoted, parsed.text)
+        assertEquals(listOf("set_timer"), parsed.actions.map { it.type })
+    }
+
+    @Test
+    fun blocksWithoutAnyActionAreUnreadable() {
+        for (body in listOf("{\"actions\": [not valid}", "", "{\"actions\":[]}", "{\"seconds\":5}", "\"text\"")) {
+            val parsed = DeviceActionParser.parse("Answer.\n```hermes-device\n$body\n```\nMore?")
+            assertEquals("Answer.\nMore?", parsed.text)
+            assertTrue(parsed.actions.isEmpty())
+            assertTrue(body, parsed.unreadableDeviceBlock)
+        }
+        // A repeated action is not run twice, but it was readable.
+        val block = "```hermes-device\n$timer\n```"
+        assertFalse(DeviceActionParser.parse("$block\n$block").unreadableDeviceBlock)
+        assertFalse(DeviceActionParser.parse("No block.").unreadableDeviceBlock)
+    }
+
+    @Test
+    fun visibleReplyHidesDeviceBlocksWhileTheyStream() {
+        val full = "Setting it. ```hermes-device\n$timer\n``` Anything else?"
+        val blockStart = full.indexOf('`')
+        val blockEnd = full.lastIndexOf('`') + 1
+        for (length in 0..full.length) {
+            val expected = when {
+                length <= blockStart -> full.take(length).trim()
+                length <= blockEnd -> "Setting it."
+                else -> ("Setting it. " + full.substring(blockEnd, length).trim()).trim()
+            }
+            assertEquals("length=$length", expected, DeviceActionParser.visibleReply(full.take(length)))
+        }
+        for (partial in listOf("`", "``", "```", "```herm", "``` HERMES-dev", "```hermes-device")) {
+            assertEquals(partial, "Ok.", DeviceActionParser.visibleReply("Ok.\n$partial"))
+        }
+    }
+
+    @Test
+    fun visibleReplyKeepsMarkdownAndQuotedBlocks() {
+        for (text in listOf(
+            "Run `ls` now",
+            "```kotlin\nval x = 1",
+            "```kotlin\nval x = 1\n```\nDone.",
+            "Quote:\n````\n```hermes-device\n$timer\n```\n````\nEnd.",
+            "Quote:\n```\n```hermes-device\n$timer\n```\n```\nEnd.",
+        )) {
+            assertEquals(text, DeviceActionParser.visibleReply(text))
+        }
     }
 }

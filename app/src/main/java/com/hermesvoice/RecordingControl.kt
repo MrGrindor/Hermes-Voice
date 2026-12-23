@@ -7,7 +7,6 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The user's early Stop for one recording. Create a new one before showing "Listening…" and pass
@@ -15,12 +14,37 @@ import java.util.concurrent.atomic.AtomicBoolean
  * an earlier recording cannot end this one.
  */
 class StopToken {
-    private val requested = AtomicBoolean(false)
+    private val lock = Any()
+    private val listeners = ArrayList<() -> Unit>()
 
-    val isRequested: Boolean get() = requested.get()
+    @Volatile
+    var isRequested: Boolean = false
+        private set
 
     fun request() {
-        requested.set(true)
+        val actions = synchronized(lock) {
+            if (isRequested) return
+            isRequested = true
+            listeners.toList().also { listeners.clear() }
+        }
+        actions.forEach(::runQuietly)
+    }
+
+    /** Calls [action] once, on the thread that requests the stop; at once when that already happened. */
+    fun onStop(action: () -> Unit) {
+        val alreadyRequested = synchronized(lock) {
+            if (!isRequested) listeners.add(action)
+            isRequested
+        }
+        if (alreadyRequested) runQuietly(action)
+    }
+
+    /** A failing listener must not take down whoever tapped Stop. */
+    private fun runQuietly(action: () -> Unit) {
+        try {
+            action()
+        } catch (_: Exception) {
+        }
     }
 }
 

@@ -28,11 +28,21 @@ class VoiceEndpointer(
     var speechDetected: Boolean = false
         private set
 
+    /** 0-based index of the frame that first set [speechDetected]; speech itself began a little earlier. */
+    var speechDetectedAtIndex: Int? = null
+        private set
+
+    /** Whether [Decision.DONE] came from [maxDurationMs], so the speaker may not have finished. */
+    var endedAtMaxDuration: Boolean = false
+        private set
+
+    private var frameIndex: Int = -1
     private var speechMs: Long = 0L
     private var continuousSilenceMs: Long = 0L
 
     fun onFrame(frame: ShortArray): Decision {
         elapsedMs += frameMs
+        frameIndex++
         val rms = computeRms(frame)
 
         adaptiveLevel?.observe(rms)
@@ -46,11 +56,11 @@ class VoiceEndpointer(
             speechMs += frameMs
             continuousSilenceMs = 0L
             if (speechMs >= minSpeechMs && isSpeechRun()) {
-                speechDetected = true
+                markSpeechDetected()
             }
         } else {
             if (!speechDetected && wasShortUtterance()) {
-                speechDetected = true
+                markSpeechDetected()
             }
             speechMs = 0L
             if (speechDetected) {
@@ -59,6 +69,7 @@ class VoiceEndpointer(
         }
 
         if (elapsedMs >= maxDurationMs) {
+            endedAtMaxDuration = speechDetected
             return if (speechDetected) Decision.DONE else Decision.NO_SPEECH_TIMEOUT
         }
         if (speechDetected) {
@@ -69,6 +80,11 @@ class VoiceEndpointer(
             return Decision.NO_SPEECH_TIMEOUT
         }
         return Decision.CONTINUE
+    }
+
+    private fun markSpeechDetected() {
+        speechDetected = true
+        if (speechDetectedAtIndex == null) speechDetectedAtIndex = frameIndex
     }
 
     private fun isSpeechRun(): Boolean = adaptiveLevel == null ||

@@ -27,4 +27,11 @@ class PromptsTest {
             assertTrue("Prompt should mention $action", prompt.contains(action))
         }
     }
+
+    @Test
+    fun promptRequiresTheBlockDespiteANoCodeBlockRule() {
+        val prompt = Prompts.build("Set a timer")
+        assertTrue(prompt.contains("read by the app and never spoken aloud"))
+        assertTrue(prompt.contains("must include it, even if you are told not to use code blocks or markdown"))
+    }
 }

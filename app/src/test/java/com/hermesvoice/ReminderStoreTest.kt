@@ -55,11 +55,49 @@ class ReminderStoreTest {
     fun aFullListRefusesNewRemindersButReplacesExistingOnes() {
         repeat(Reminders.MAX_REMINDERS) { assertTrue(store.add(entry("r$it"))) }
         var armed = false
-        assertFalse(store.add(entry("extra")) { armed = true })
+        assertFalse(store.add(entry("extra")) { armed = true; true })
         assertFalse(armed)
-        assertTrue(store.add(ReminderEntry("r0", "new text", 2_000L)) { armed = true })
+        assertTrue(store.add(ReminderEntry("r0", "new text", 2_000L)) { armed = true; true })
         assertTrue(armed)
         assertEquals(Reminders.MAX_REMINDERS, store.all().size)
+    }
+
+    @Test
+    fun aReminderThatCouldNotBeArmedIsNotKept() {
+        store.add(entry("a"))
+        assertFalse(store.add(entry("b")) { false })
+        assertEquals(listOf(entry("a")), store.all())
+    }
+
+    @Test
+    fun aFailureWhileArmingRollsBackAndIsReported() {
+        store.add(entry("a"))
+        assertFalse(store.add(entry("b")) { throw SecurityException("no") })
+        assertEquals(listOf(entry("a")), store.all())
+    }
+
+    @Test
+    fun theReminderIsAlreadyStoredWhileArming() {
+        var stored = emptyList<ReminderEntry>()
+        assertTrue(store.add(entry("a")) { stored = store.all(); true })
+        assertEquals(listOf(entry("a")), stored)
+    }
+
+    @Test
+    fun aDisabledChannelOrAppMeansTheReminderCannotShow() {
+        assertTrue(canShowReminders(notificationsAllowed = true, channelEnabled = true))
+        assertFalse(canShowReminders(notificationsAllowed = true, channelEnabled = false))
+        assertFalse(canShowReminders(notificationsAllowed = false, channelEnabled = true))
+        assertFalse(canShowReminders(notificationsAllowed = false, channelEnabled = false))
+    }
+
+    @Test
+    fun aReminderThatCannotShowIsNotReportedAsPlainSuccess() {
+        assertEquals(ActionResult("Reminder set", done = true), reminderSetResult("Reminder set", canShow = true))
+        assertEquals(
+            ActionResult("Reminder set · notifications off", done = false),
+            reminderSetResult("Reminder set", canShow = false),
+        )
     }
 
     @Test

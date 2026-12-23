@@ -159,7 +159,7 @@ object NativeAuthUrls {
 
 /**
  * One-shot HTTP server on 127.0.0.1 that receives the OAuth redirect to `/callback`.
- * Requests are read with hard size limits, workers and connections are capped, and the state is
+ * Requests are read with hard size limits, concurrent connections are capped, and the state is
  * checked in constant time before anything else in the request is trusted.
  */
 class CallbackServer {
@@ -235,7 +235,6 @@ class CallbackServer {
         resultDeferred: CompletableDeferred<CallbackResult>,
         deadlineNs: Long,
     ) {
-        var acceptedCount = 0
         while (!closed.get() && !resultDeferred.isCompleted) {
             val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
             if (remainingMs <= 0L) {
@@ -257,15 +256,8 @@ class CallbackServer {
                 return
             }
 
-            acceptedCount++
-            if (acceptedCount > MAX_ACCEPTED_CONNECTIONS) {
-                closeQuietly(client)
-                resultDeferred.completeExceptionally(
-                    HermesException("Too many callback connections — tap Connect to try again"),
-                )
-                return
-            }
-
+            // Excess connections are dropped, however many come: any app on the phone can open them,
+            // and that must not end the sign-in. The browser's callback gets the next free worker.
             if (!workerSlots.tryAcquire()) {
                 closeQuietly(client)
                 continue
@@ -491,7 +483,6 @@ class CallbackServer {
         private const val MAX_LINE_BYTES = 2_048
         private const val MAX_HEADER_BYTES = 8_192
         private const val MAX_CONCURRENT_WORKERS = 8
-        private const val MAX_ACCEPTED_CONNECTIONS = 256
 
         private const val CONTENT_TYPE_TEXT = "text/plain; charset=utf-8"
         private const val CONTENT_TYPE_HTML = "text/html; charset=utf-8"

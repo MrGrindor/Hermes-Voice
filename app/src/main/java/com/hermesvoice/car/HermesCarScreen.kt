@@ -124,18 +124,19 @@ class HermesCarScreen(
     }
 
     private fun talkAction(state: CarUiState): Action {
-        val listening = state.phase == CarPhase.LISTENING
+        // While thinking, it cancels the turn (see CarVoiceController.onTalk).
+        val stops = state.phase == CarPhase.LISTENING || state.phase == CarPhase.THINKING
         val builder = Action.Builder()
-            .setTitle(carContext.getString(if (listening) R.string.car_stop else R.string.car_talk))
-            .setIcon(icon(if (listening) R.drawable.ic_car_stop else R.drawable.ic_car_mic))
+            .setTitle(carContext.getString(if (stops) R.string.car_stop else R.string.car_talk))
+            .setIcon(icon(if (stops) R.drawable.ic_car_stop else R.drawable.ic_car_mic))
             .setOnClickListener { controller.onTalk() }
-        if (listening) {
+        if (stops) {
             // Pane body actions (ACTIONS_CONSTRAINTS_BODY_WITH_PRIMARY_ACTION) may carry a
             // background colour without being primary.
             builder.setBackgroundColor(CarColor.RED)
         }
         if (carContext.carAppApiLevel >= 5) {
-            builder.setEnabled(state.phase != CarPhase.THINKING)
+            builder.setEnabled(true)
         }
         return builder.build()
     }

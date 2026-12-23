@@ -15,6 +15,8 @@ internal fun parseJsonOrNull(text: String): JSONObject? {
         JSONObject(text)
     } catch (_: Exception) {
         null
+    } catch (_: StackOverflowError) {
+        null // nested too deeply
     }
 }
 
@@ -30,6 +32,14 @@ internal fun extractRpcError(frame: JSONObject, fallback: String): String {
         code != 0 -> "$fallback (code $code)"
         else -> fallback
     }
+}
+
+/** Whether the gateway refused a request's parameters, as an older one does for a field it does not know. */
+internal fun isInvalidParams(frame: JSONObject): Boolean {
+    val error = frame.optJSONObject("error") ?: return false
+    if (error.optInt("code", 0) != 4001) return false
+    val reason = error.optJSONObject("data")?.optNonNullString("reason").orEmpty()
+    return reason.ifEmpty { error.optNonNullString("message") } == "invalid_params"
 }
 
 /**

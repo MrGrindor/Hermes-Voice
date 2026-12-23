@@ -9,18 +9,27 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.car.app.CarContext
 import androidx.core.content.ContextCompat
+import com.hermesvoice.CAR_SPEECH_PREFIX
 import com.hermesvoice.CarMicService
 import com.hermesvoice.DeviceActionParser
 import com.hermesvoice.DeviceActions
+import com.hermesvoice.FocusHold
 import com.hermesvoice.HermesClient
+import com.hermesvoice.PendingSpeechFile
 import com.hermesvoice.Prompts
 import com.hermesvoice.R
 import com.hermesvoice.RecordingResult
 import com.hermesvoice.SettingsStore
 import com.hermesvoice.StopToken
+import com.hermesvoice.TurnDrop
+import com.hermesvoice.TurnGuard
+import com.hermesvoice.TurnMark
+import com.hermesvoice.TurnPreparation
+import com.hermesvoice.TurnTiming
 import com.hermesvoice.VoiceRecorder
 import com.hermesvoice.WavEncoder
 import com.hermesvoice.rethrowIfCancelled
@@ -29,7 +38,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -66,10 +77,13 @@ class CarVoiceController(context: CarContext) {
         // only fall back to the phone microphone (and its foreground-service rule) when it doesn't.
         if (carContext.carAppApiLevel >= 5) CarMicRecorder(carContext, appContext) else null
     }
+
+    /** Whether to try the car's microphone at all. Only used on the main thread. */
+    private val carMicRetry = CarMicRetry()
     private val scope = CoroutineScope(
         SupervisorJob() +
             Dispatchers.Main.immediate +
-            CoroutineExceptionHandler { _, e -> Log.w(LOG_TAG, "car voice coroutine failed", e) }
+            CoroutineExceptionHandler { _, e -> Log.w(LOG_TAG, "car voice coroutine failed: ${describeForLog(e)}") }
     )
 
     var state: CarUiState = CarUiState(
@@ -81,6 +95,7 @@ class CarVoiceController(context: CarContext) {
     var onStateChanged: (() -> Unit)? = null
 
     private var activeJob: Job? = null
+    private var activePreparation: TurnPreparation? = null
 
     /** Belongs to the recording that is (or is about to be) running; only used on the main thread. */
     private var stopToken = StopToken()
@@ -99,7 +114,11 @@ class CarVoiceController(context: CarContext) {
             CarPhase.LISTENING -> {
                 stopToken.request()
             }
-            CarPhase.THINKING -> Unit
+            // A misheard request: drop it, but keep the exchange on screen and the conversation.
+            CarPhase.THINKING -> {
+                cancelActiveJobAndPlayback()
+                updateState { it.copy(phase = CarPhase.IDLE, note = NOTE_CANCELLED, spokenText = "") }
+            }
             CarPhase.SPEAKING -> {
                 cancelActiveJobAndPlayback()
                 startListening()
@@ -109,6 +128,7 @@ class CarVoiceController(context: CarContext) {
     }
 
     fun startListening() {
+        val timing = TurnTiming(SystemClock::elapsedRealtime)
         if (!settings.isConfigured) {
             cancelActiveJobAndPlayback()
             updateState {
@@ -160,16 +180,30 @@ class CarVoiceController(context: CarContext) {
             if (jobToJoin != null) {
                 withTimeoutOrNull(JOIN_TIMEOUT_MS) { jobToJoin.join() }
             }
+            if ((carMicRetry.givenUp || carMicRecorder == null) && !CarMicService.active) {
+                updateState {
+                    it.copy(
+                        phase = CarPhase.ERROR,
+                        hint = HINT_CAR_MIC_OFF,
+                        note = "",
+                    )
+                }
+                return@launch
+            }
+            val preparation = TurnPreparation(this, client)
+            activePreparation = preparation
             try {
                 // The car's own microphone first (CarAudioRecord): no phone microphone, no
                 // foreground-service toggle. Only when the host has none does the phone
                 // microphone come in - and Android only gives a background app sound from it
                 // while the microphone foreground service is already running.
-                val carOutcome = carMicRecorder?.record(stop)
+                val carOutcome = if (carMicRetry.givenUp) null else carMicRecorder?.record(stop)
+                carOutcome?.let(carMicRetry::onOutcome)
                 val silentStream = carOutcome is CarMicOutcome.Result && carOutcome.silentStream
                 val result = if (carOutcome is CarMicOutcome.Result) {
                     carOutcome.result
                 } else if (!CarMicService.active) {
+                    preparation.close()
                     updateState {
                         it.copy(
                             phase = CarPhase.ERROR,
@@ -182,8 +216,10 @@ class CarVoiceController(context: CarContext) {
                     // Takes its own audio focus; the car recorder has given its focus back by now.
                     recorder.record(stop)
                 }
+                timing.mark(TurnMark.Recorded)
                 when (result) {
                     is RecordingResult.NoSpeech -> {
+                        preparation.close()
                         updateState {
                             it.copy(
                                 phase = CarPhase.IDLE,
@@ -194,6 +230,7 @@ class CarVoiceController(context: CarContext) {
                         }
                     }
                     is RecordingResult.Cancelled -> {
+                        preparation.close()
                         updateState {
                             it.copy(
                                 phase = CarPhase.IDLE,
@@ -202,6 +239,7 @@ class CarVoiceController(context: CarContext) {
                         }
                     }
                     is RecordingResult.Error -> {
+                        preparation.close()
                         updateState {
                             it.copy(
                                 phase = CarPhase.ERROR,
@@ -215,7 +253,9 @@ class CarVoiceController(context: CarContext) {
                             WavEncoder.encode(result.pcm, VoiceRecorder.SAMPLE_RATE)
                         }
                         val transcript = client.transcribe(wav)
+                        timing.mark(TurnMark.Transcribed)
                         if (transcript.isBlank()) {
+                            preparation.close()
                             updateState {
                                 it.copy(
                                     phase = CarPhase.IDLE,
@@ -223,7 +263,7 @@ class CarVoiceController(context: CarContext) {
                                 )
                             }
                         } else {
-                            runAgentTurn(transcript.trim())
+                            runAgentTurn(transcript.trim(), timing, preparation)
                         }
                     }
                 }
@@ -235,11 +275,29 @@ class CarVoiceController(context: CarContext) {
                         note = e.message ?: "Request failed",
                     )
                 }
+            } finally {
+                preparation.close()
+                if (activePreparation === preparation) activePreparation = null
             }
         }
     }
 
-    private suspend fun runAgentTurn(utterance: String) {
+    private suspend fun runAgentTurn(utterance: String, timing: TurnTiming, preparation: TurnPreparation) {
+        val speechFile = PendingSpeechFile()
+        try {
+            runAgentTurn(utterance, timing, preparation, speechFile)
+        } finally {
+            speechFile.discard()
+        }
+    }
+
+    /** Fetches the spoken reply into [speechFile]; the caller cleans up what was not played. */
+    private suspend fun runAgentTurn(
+        utterance: String,
+        timing: TurnTiming,
+        preparation: TurnPreparation,
+        speechFile: PendingSpeechFile,
+    ) {
         updateState {
             it.copy(
                 phase = CarPhase.THINKING,
@@ -251,58 +309,115 @@ class CarVoiceController(context: CarContext) {
             )
         }
 
-        val rawReply = client.runTurn(Prompts.build(utterance))
+        timing.mark(TurnMark.TurnRequested)
+        val prompt = Prompts.build(utterance)
+        val prepared = preparation.awaitAndTake()
+        val guard = TurnGuard(settings)
+        val rawReply = client.runTurn(
+            promptText = prompt,
+            voiceTurn = true,
+            onConnected = { timing.mark(TurnMark.Connected) },
+            prepared = prepared,
+            onSessionSaved = guard::onSessionSaved,
+        )
+        timing.mark(TurnMark.Replied)
         currentCoroutineContext().ensureActive()
+        val drop = guard.check()
+        if (drop != null) {
+            updateState {
+                it.copy(
+                    phase = if (drop == TurnDrop.SignedOut) CarPhase.ERROR else CarPhase.IDLE,
+                    note = drop.message,
+                )
+            }
+            return
+        }
         val parsed = DeviceActionParser.parse(rawReply)
-        val results = if (parsed.actions.isNotEmpty()) {
-            withContext(Dispatchers.IO) {
-                parsed.actions.map { deviceActions.execute(it, utterance) }
+        val shouldSpeak = parsed.text.isNotBlank()
+
+        if (shouldSpeak) {
+            // Keep CarPhase.THINKING while TTS is fetched; reply text is already visible.
+            updateState { it.copy(replyText = parsed.text) }
+        }
+
+        val results = if (shouldSpeak && parsed.actions.isNotEmpty()) {
+            coroutineScope {
+                val actionsDeferred = async(Dispatchers.IO) {
+                    deviceActions.executeAll(parsed.actions, utterance)
+                }
+                val ttsDeferred = async {
+                    fetchTtsFileSafely(parsed.text, timing, speechFile)
+                }
+                actionsDeferred.await().also { ttsDeferred.await() }
             }
         } else {
-            emptyList()
+            val actionResults = if (parsed.actions.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    deviceActions.executeAll(parsed.actions, utterance)
+                }
+            } else {
+                emptyList()
+            }
+            if (shouldSpeak) fetchTtsFileSafely(parsed.text, timing, speechFile)
+            actionResults
         }
-        val actionSummary = CarTexts.actionSummary(results)
+        val actionSummary = if (parsed.unreadableDeviceBlock && parsed.actions.isEmpty()) {
+            DeviceActionParser.UNREADABLE_ACTION_NOTE
+        } else {
+            CarTexts.actionSummary(results)
+        }
 
-        updateState {
-            it.copy(
-                replyText = parsed.text,
-                actionText = actionSummary,
-            )
+        if (!shouldSpeak || actionSummary.isNotEmpty()) {
+            updateState {
+                it.copy(
+                    replyText = parsed.text,
+                    actionText = actionSummary,
+                )
+            }
         }
 
-        if (parsed.text.isNotBlank()) {
-            updateState { it.copy(phase = CarPhase.SPEAKING, spokenText = "") }
-            playTtsSafely(parsed.text)
-        }
+        speechFile.take()?.let { playTtsFileSafely(it, parsed.text, timing) }
+        logTiming(timing)
 
         updateState { it.copy(phase = CarPhase.IDLE, spokenText = "") }
     }
 
-    private suspend fun playTtsSafely(text: String) {
-        val tempFile = try {
-            val audio = client.speak(text)
-            currentCoroutineContext().ensureActive()
-            withContext(Dispatchers.IO) {
-                val cacheDir = appContext.cacheDir
-                cacheDir.listFiles { file -> file.name.startsWith(TTS_FILE_PREFIX) }
-                    ?.forEach { it.delete() }
-                val file = File(cacheDir, "$TTS_FILE_PREFIX${System.currentTimeMillis()}.${audio.extension}")
-                file.writeBytes(audio.bytes)
-                file
-            }
-        } catch (e: Exception) {
-            rethrowIfCancelled(e)
-            // The reply text stays on screen; say why it is silent. Never the reply text or tokens.
-            Log.w(LOG_TAG, "car TTS fetch failed: ${describe(e)}")
-            return
-        }
+    /** Logs the turn once: when its reply starts playing, else when the turn finishes. */
+    private fun logTiming(timing: TurnTiming) {
+        timing.reportOnce()?.let { Log.i(LOG_TAG, "car $it") }
+    }
 
+    /** Fetches TTS audio into [target], which stays empty on failure. */
+    private suspend fun fetchTtsFileSafely(text: String, timing: TurnTiming, target: PendingSpeechFile) = try {
+        timing.mark(TurnMark.SpeakRequested)
+        val audio = client.speak(text)
+        timing.mark(TurnMark.SpeechFetched)
+        currentCoroutineContext().ensureActive()
+        withContext(Dispatchers.IO) {
+            target.write(appContext.cacheDir, CAR_SPEECH_PREFIX, audio)
+        }
+    } catch (e: Exception) {
+        rethrowIfCancelled(e)
+        // The reply text stays on screen; say why it is silent. Never the reply text or tokens.
+        Log.w(LOG_TAG, "car TTS fetch failed: ${describeForLog(e)}")
+        Unit
+    }
+
+    private suspend fun playTtsFileSafely(file: File, text: String, timing: TurnTiming) {
         try {
-            playAudioFile(tempFile, text)
+            playAudioFile(file, text, onStarted = {
+                updateState { it.copy(phase = CarPhase.SPEAKING, spokenText = "") }
+                timing.mark(TurnMark.PlaybackStarted)
+                logTiming(timing)
+            })
         } catch (e: Exception) {
+            try {
+                file.delete()
+            } catch (_: Exception) {
+            }
             rethrowIfCancelled(e)
             // The text reply remains shown.
-            Log.w(LOG_TAG, "car TTS playback failed: ${describe(e)}")
+            Log.w(LOG_TAG, "car TTS playback failed: ${describeForLog(e)}")
         }
     }
 
@@ -310,7 +425,11 @@ class CarVoiceController(context: CarContext) {
      * Plays [file] and keeps [CarUiState.spokenText] in step with playback. Runs on the main
      * thread, so the player callbacks and the caption ticker share the main looper.
      */
-    private suspend fun playAudioFile(file: File, text: String) = suspendCancellableCoroutine<Unit> { cont ->
+    private suspend fun playAudioFile(
+        file: File,
+        text: String,
+        onStarted: () -> Unit,
+    ) = suspendCancellableCoroutine<Unit> { cont ->
         val player = MediaPlayer()
         synchronized(playerLock) {
             activePlayer?.let { releaseQuietly(it) }
@@ -360,8 +479,9 @@ class CarVoiceController(context: CarContext) {
             player.setOnPreparedListener { mp ->
                 try {
                     if (cont.isActive) {
-                        requestPlaybackFocus()
+                        requestPlaybackFocus(onLost = ::finish)
                         mp.start()
+                        onStarted()
                         Log.i(LOG_TAG, "car TTS playback started (${mp.duration} ms)")
                         startCaptionTicker(mp, text)
                     } else {
@@ -370,13 +490,13 @@ class CarVoiceController(context: CarContext) {
                 } catch (e: Exception) {
                     // The player was released or failed meanwhile: this runs on the main looper,
                     // where an exception would take the app down.
-                    Log.w(LOG_TAG, "car TTS start failed: ${describe(e)}")
+                    Log.w(LOG_TAG, "car TTS start failed: ${describeForLog(e)}")
                     finish()
                 }
             }
             player.prepareAsync()
         } catch (e: Exception) {
-            Log.w(LOG_TAG, "car TTS prepare failed: ${describe(e)}")
+            Log.w(LOG_TAG, "car TTS prepare failed: ${describeForLog(e)}")
             finish()
         }
     }
@@ -384,17 +504,28 @@ class CarVoiceController(context: CarContext) {
     /**
      * Transient, may-duck focus for the reply: the car's music (captured from the phone by the
      * host) ducks while Hermes speaks. Given back by [abandonPlaybackFocus] on every exit path.
+     * [onLost] is called on the main thread when another app (e.g. a phone call) takes the focus.
      */
-    private fun requestPlaybackFocus() {
+    private fun requestPlaybackFocus(onLost: () -> Unit) {
         val am = audioManager ?: return
         abandonPlaybackFocus()
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+        lateinit var request: AudioFocusRequest
+        val listener = AudioManager.OnAudioFocusChangeListener { change ->
+            // A change that was still queued when this reply ended must not touch the next one.
+            val current = synchronized(playerLock) { activeFocus === request }
+            if (current && FocusHold.isLoss(change)) {
+                Log.i(LOG_TAG, "car TTS stopped: audio focus lost ($change)")
+                onLost()
+            }
+        }
+        request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
             .setAudioAttributes(TTS_ATTRIBUTES)
+            .setOnAudioFocusChangeListener(listener, mainHandler)
             .build()
         val granted = try {
             am.requestAudioFocus(request)
         } catch (e: Exception) {
-            Log.w(LOG_TAG, "car TTS audio focus request failed: ${describe(e)}")
+            Log.w(LOG_TAG, "car TTS audio focus request failed: ${describeForLog(e)}")
             return
         }
         // Held even when not granted (abandoning an ungranted request is harmless); the reply
@@ -473,9 +604,12 @@ class CarVoiceController(context: CarContext) {
         onStateChanged = null
         cancelActive()
         scope.cancel()
+        carMicRetry.reset()
     }
 
     private fun cancelActiveJobAndPlayback() {
+        activePreparation?.close()
+        activePreparation = null
         val current = activeJob
         if (current != null) {
             current.cancel()
@@ -532,13 +666,7 @@ class CarVoiceController(context: CarContext) {
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
 
-        /** Exception type and (server-side) message for the log, kept to one short line. */
-        private fun describe(e: Throwable): String {
-            val message = e.message?.replace('\n', ' ')?.take(160)
-            return if (message.isNullOrBlank()) e.javaClass.simpleName else "${e.javaClass.simpleName}: $message"
-        }
         private const val JOIN_TIMEOUT_MS = 400L
-        private const val TTS_FILE_PREFIX = "cartts_"
         private const val CAPTION_TICK_MS = 250L
         const val HINT_NOT_CONNECTED =
             "Not connected — open Hermes Voice on your phone → Settings → Connect, then reopen Hermes."
@@ -549,6 +677,7 @@ class CarVoiceController(context: CarContext) {
             "Car mic is off — open Hermes Voice on your phone → Settings → turn on Car mic, then tap Talk."
         private const val NOTE_NO_SPEECH = "Didn't hear anything — tap Talk and try again."
         private const val NOTE_DIDNT_CATCH = "Didn't catch that — try again."
+        private const val NOTE_CANCELLED = "Cancelled"
         private const val NOTE_NEW_CONVERSATION = "New conversation"
     }
 }

@@ -22,13 +22,21 @@ internal class ReminderStore(
 ) {
     fun all(): List<ReminderEntry> = synchronized(lock) { parse(read()) }
 
-    /** Adds or replaces [entry] and calls [arm]; false (and unchanged) when the list is full. */
-    fun add(entry: ReminderEntry, arm: () -> Unit = {}): Boolean = synchronized(lock) {
+    /**
+     * Adds or replaces [entry] and calls [arm]. False when the list is full, or when [arm] returned
+     * false or failed: the entry is not kept then.
+     */
+    fun add(entry: ReminderEntry, arm: () -> Boolean = { true }): Boolean = synchronized(lock) {
         val others = all().filterNot { it.id == entry.id }
         if (others.size >= Reminders.MAX_REMINDERS) return false
         write(toJson(others + entry))
-        arm()
-        true
+        val armed = try {
+            arm()
+        } catch (_: Exception) {
+            false
+        }
+        if (!armed) write(toJson(others))
+        armed
     }
 
     fun remove(id: String): ReminderEntry? = synchronized(lock) {

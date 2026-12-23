@@ -213,4 +213,32 @@ class SettingsStoreUrlTest {
         assertFalse(ServerUrl.isInsecurePublicHttpUrl("http://"))
         assertFalse(ServerUrl.isInsecurePublicHttpUrl("not-a-url"))
     }
+
+    @Test
+    fun requireSecureUrlRejectsAnythingButSchemeHostPortAndPath() {
+        for (url in listOf(
+            "https://user@example.com",
+            "https://user:secret@example.com/hermes",
+            "http://user@192.168.1.50:30629",
+            "https://example.com?x=1",
+            "https://example.com/hermes?",
+            "https://example.com/#top",
+            "https://example.com#",
+            "http://010.0.0.1:30629",
+            "http://192.168.01.50",
+            "https://10.0.0.001",
+        )) {
+            val e = assertThrows(url, IllegalArgumentException::class.java) { ServerUrl.requireSecureUrl(url) }
+            assertFalse(url, "secret" in e.message.orEmpty())
+        }
+        for (url in listOf(
+            "https://example.com:8443/hermes/v1",
+            "https://0.example.com",
+            "http://10.0.0.1:30629",
+            "http://127.0.0.1",
+            "http://[fe80::1]:30629/hermes",
+        )) {
+            assertEquals(url, ServerUrl.requireSecureUrl(url))
+        }
+    }
 }

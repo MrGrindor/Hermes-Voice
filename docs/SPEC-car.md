@@ -1,5 +1,17 @@
 # Hermes Voice — Car App tile (v0.4.0)
 
+> **Status (0.5.6):** The first sections (up to *Strings*, *Tests*, *Docs*) are the v0.4.0 build brief; where the app has
+> moved on, the text says so. Current behaviour in short:
+> - **Dependencies**: `androidx.car.app:app` and `androidx.car.app:app-projected`, both 1.8.0. The car microphone
+>   (`CarAudioRecord`) comes first, the phone microphone is the fallback (*Mic*).
+> - **Speech**: one clip per reply from `POST /api/audio/speak`, played with `MediaPlayer` as `USAGE_MEDIA`. The phone's
+>   streaming speech (`/api/audio/speak-stream`) is **not** used in the car.
+> - **Turn**: same as on the phone (`SPEC.md` §4): connection prepared while listening, `voice_turn`, a reply is dropped
+>   after a sign-out or a new conversation, one `car turn timing: …` log line per turn.
+> - **Talk/Stop**: Stop (red) while listening ends the recording; Stop while thinking cancels the turn and keeps the
+>   conversation (note "Cancelled"); Talk while speaking interrupts and listens.
+> - **Timers and alarms** go to the phone's Clock app, see *Timers and alarms from the car*.
+
 Add a Car App Library templated app ("Hermes" tile) to Hermes Voice so the driver can talk
 to Hermes from the car screen. Primary hosts: **Gearslip** (`app.seb3thehacker.gearslip`,
 upstream AA-protocol client, no Google) and **myCar** (`io.github.sirionero.mycar`, fork).
@@ -14,7 +26,8 @@ DeviceActionParser, DeviceActions, VoiceRecorder, WavEncoder.
   - `gradle/libs.versions.toml`: `carApp = "1.8.0"` under `[versions]`;
     `androidx-car-app = { module = "androidx.car.app:app", version.ref = "carApp" }` under `[libraries]`.
   - `app/build.gradle.kts`: `implementation(libs.androidx.car.app)`.
-  - Do NOT add `app-projected` / `app-automotive` (we do not use CarAudioRecord, see "Mic").
+  - Superseded since v0.4.1: `androidx.car.app:app-projected:1.8.0` (`libs.androidx.car.app.projected`) is a dependency
+    too; `CarAudioRecord` needs it (see "Mic"). `app-automotive` is still not used.
   - No other new dependencies. Do not change Kotlin/AGP/compileSdk/minSdk.
 - Do not change existing phone-app behaviour or security (0.3.0 stays); all existing unit tests must stay green.
 - Bump `versionCode = 5`, `versionName = "0.4.0"`.
@@ -71,8 +84,8 @@ Inside `<application>` in `app/src/main/AndroidManifest.xml`:
 Use Car App Library 1.8.0 APIs. Gearslip offers car API level 8 and renders all 16 templates.
 Keep `minCarApiLevel` at its default (do not set `androidx.car.app.minCarApiLevel` metadata).
 Use only level-1 template APIs: `PaneTemplate`, `Pane`, `Row`, `ActionStrip`, `Action`, `CarIcon`,
-`CarColor`, `CarText`, `Screen.invalidate()`. Do NOT use `CarContext.requestPermissions`, `Header`
-(API 7), maps, or `CarAudioRecord`.
+`CarColor`, `CarText`, `Screen.invalidate()`. Do NOT use `CarContext.requestPermissions` or maps. (Superseded: `Header`
+is used on car API 7+ since v0.4.3 and `CarAudioRecord` on car API 5+ since v0.4.1, each behind a level check.)
 
 ### `HermesCarAppService : CarAppService()`
 - `override fun onCreateSession(): Session = HermesCarSession()`
@@ -101,8 +114,8 @@ Use only level-1 template APIs: `PaneTemplate`, `Pane`, `Row`, `ActionStrip`, `A
     4. **Actions row** — only when `state.actionText` is non-blank: title `Done`,
        one text `fit(actionText, 78)` (+ remainder second text).
   - `.setActionStrip(ActionStrip.Builder() ... )`:
-    - Mic action: `Action.Builder().setTitle(<"Talk" | "Stop">).setIcon(CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_stat_voice)).setTint(CarColor.DEFAULT).build()).setOnClickListener { controller.onTalk() }.setEnabled(phase != THINKING).build()`
-      Title is `Stop` while `phase == LISTENING`, otherwise `Talk`.
+    - Mic action: `Action.Builder().setTitle(<"Talk" | "Stop">).setIcon(CarIcon.Builder(IconCompat.createWithResource(carContext, R.drawable.ic_stat_voice)).setTint(CarColor.DEFAULT).build()).setOnClickListener { controller.onTalk() }.setEnabled(true).build()`
+      Title is `Stop` while `phase` is `LISTENING` or `THINKING`, otherwise `Talk`.
     - `Action.Builder().setTitle("New chat").setOnClickListener { controller.newConversation() }.build()`
       (text-only action; keep the title ≤ 9 chars).
   - No header action.
@@ -129,8 +142,9 @@ data class CarUiState(
   - if `!settings.isConfigured` → `hint = "Not connected — open Hermes Voice on your phone → Settings → Connect, then reopen Hermes."`, phase IDLE.
   - else → `hint = "Tap Talk and ask Hermes."`
 - `onTalk()`:
-  - `LISTENING` → `recorder.requestStopEarly()`.
-  - `THINKING` → ignore.
+  - `LISTENING` → request the recording's `StopToken`.
+  - `THINKING` → `cancelActiveJobAndPlayback()`, phase IDLE, note `"Cancelled"`; the exchange on screen and the
+    conversation stay (until 0.5.5: ignored).
   - `SPEAKING` → `cancelActiveJobAndPlayback()` then `startListening()` (barge-in).
   - `IDLE` / `ERROR` → `startListening()`.
 - `startListening()`:
@@ -170,7 +184,7 @@ data class CarUiState(
   rather than changing VoiceViewModel.
 - `newConversation()`: `cancelActive()`; `settings.clearSession()`; clear userText/replyText/actionText;
   phase IDLE; note `"New conversation"`.
-- `cancelActive()`: cancel active job; `recorder.requestStopEarly()`; `stopPlayback()`; phase IDLE;
+- `cancelActive()`: cancel active job (which also ends its recording) and preparation; `stopPlayback()`; phase IDLE;
   clear `note`; notify (do not clear userText/replyText — the driver can still read the last exchange).
 - `close()`: `cancelActive()`; `scope.cancel()`.
 - Internal helper `cancelActiveJobAndPlayback()` used by onTalk barge-in: cancels the job and stops playback.
@@ -214,7 +228,11 @@ Two microphone paths, tried in this order (v0.4.1):
    car's 16 kHz mono PCM through a `ParcelFileDescriptor`; the recorder reads it, runs the same
    `PcmFrameAssembler` + `VoiceEndpointer`, and records from the car's microphone with **no phone
    microphone and no foreground-service toggle**. When the host returns `null` (or the first read
-   returns end-of-stream) the outcome is `CarMicOutcome.Unavailable`.
+   returns end-of-stream) the outcome is `CarMicOutcome.Unavailable`. **Retry policy**
+   (`CarMicRetry`): a host may refuse only once (e.g. a voice-button launch before the tile is on
+   screen), so the car microphone is skipped for the rest of the session only after two consecutive
+   `Unavailable`; any `CarMicOutcome.Result` resets the count. Car API < 5 never tries it. A failed
+   `CarAudioRecord.create` or `startRecording`, or a read error before the first byte, counts as `Unavailable` too.
 2. **Phone microphone fallback** — `VoiceRecorder` (existing 16 kHz VAD recorder). Android 11+ only
    lets a background app record through `AudioRecord` while a microphone-type foreground service is
    already running, and such a service only gets audio if started while the app was in the foreground
@@ -238,7 +256,8 @@ tested by `CarMicDiagnosticsTest`.
   time, so a car that is slow to answer never ran it early; but leading silence (the car's mic or a
   host fallback starting up) did count. Frames before the first one whose peak reaches
   `CarMicStats.SILENT_PEAK` (100 of 32767) are dropped and not fed to the endpointer; from then on the
-  usual 6 s no-speech / 1.2 s end-of-speech / 15 s max rules apply.
+  usual 6 s no-speech / 15 s max rules apply, and 900 ms of silence end the recording (1.2 s until
+  v0.5.2). The silence around the speech is cut off before the upload (`PcmTrim`, `SPEC.md` §5).
 - **Wall-clock watchdog** (`CarMicWatch`, checked every 250 ms): no sound within 8 s of
   `startRecording()` (`NO_SOUND`), bytes stopping for 3 s (`STALLED`), or 30 s overall
   (`OVERALL_CAP`) end the recording via `CarAudioRecord.stopRecording()` — which also tells the host,
@@ -255,7 +274,7 @@ tested by `CarMicDiagnosticsTest`.
   `car mic: NoSpeech, silent stream (no sound within 8000 ms); 8012 ms, bytes=256000, samples=128000,
   firstByte=120 ms, peak=0, maxRms=0, speech=false, endpointer=none` — outcome, reason (`end of stream
   before any byte`, `no bytes within 8000 ms`, `stream stalled…`, `host ended the stream`, `stopped`,
-  `read failed: …`, `CarAudioRecord.create failed`), duration, bytes, samples, time to first byte,
+  `read failed: …`, `overall cap…`, `audio focus lost`, `startRecording failed: …`), duration, bytes, samples, time to first byte,
   peak |sample|, max frame RMS, `speechDetected`, last endpointer decision. Read with
   `adb logcat -s HermesVoice AareMic AareCarApp`.
 
@@ -264,7 +283,7 @@ tested by `CarMicDiagnosticsTest`.
   `PaneTemplate` validates the strip against `ACTIONS_CONSTRAINTS_SIMPLE` (max 1 custom title),
   so the strip holds only `New chat`.
 - `Action.Builder.setEnabled` is API 5 (`@RequiresCarApi(5)`), guarded by
-  `carContext.carAppApiLevel >= 5`.
+  `carContext.carAppApiLevel >= 5`. It is always `true` now that Stop also works while thinking.
 - `HermesCarAppService.createHostValidator()` allowlist format (`[digest,package]`) and both
   release digests were verified against the 1.8.0 library source and the real release APKs
   (Gearslip 0.5.4-alpha, myCar 0.8.2-alpha).
@@ -275,7 +294,8 @@ tested by `CarMicDiagnosticsTest`.
 - `CarVoiceController` uses `applicationContext`, a `CoroutineExceptionHandler`, a bounded
   (400 ms) join of a cancelled job, and `ensureActive()` after the agent turn and in its catch blocks, so a
   cancelled turn holds neither "Listening…" nor a stale state update. Car TTS temp files use the
-  `cartts_` prefix so the phone app's `tts_` cleanup cannot delete them.
+  `cartts_` prefix so the phone app's `tts_` cleanup cannot delete them. They are deleted after playback and when a
+  turn is cancelled between fetch and playback (`PendingSpeechFile`); leftovers of an earlier process go at app start.
 - Exchange rows are kept to three (Status, You, Hermes + action result as the Hermes row's
   second line) and the idle hint is hidden once an exchange exists: on an 800x480 car screen a
   fourth row falls below the fold and Gearslip's pane does not scroll (seen in the CarPreview
@@ -286,7 +306,17 @@ Add `app/src/test/java/com/hermesvoice/car/CarTextsTest.kt` (JUnit4) covering: s
 whitespace collapsing, truncation with ellipsis and max bound, `max <= 0`, surrogate-pair safety
 (e.g. a string of emoji), empty input.
 
-## Docs
+## Timers and alarms from the car
+Rules and result texts are in `SPEC.md` §8; what matters in the car, where none of the app's activities is on screen:
+- With **"Display over other apps"** granted to Hermes Voice (phone: **Settings → Timers in Clock app**), `set_timer` and
+  `set_alarm` launch the phone's Clock app with `EXTRA_SKIP_UI`. The handler is resolved first and launched explicitly; if
+  there is none, or only Android's chooser (several clock apps, no default), the in-app timer or alarm is used instead.
+- Without it Android would silently block the launch, so the timer or alarm is set in-app (`ClockAlarms`) and the result
+  ends in ` · allow "Display over other apps" to use Clock`.
+- The permission changes nothing for `open_app`, `web_search` and `call`: from the car they post a notification to tap.
+- A launch from the car with and without the permission still needs a car test.
+
+## Docs (v0.4.0 brief, done; the README's car section has since been rewritten)
 README.md: add a "Car (Gearslip / myCar / Android Auto)" section: what the tile is; Gearslip launcher
 → Apps → Hermes; Talk button records with the phone microphone (hosts don't expose the car mic to
 Car App Library apps); requires the same Hermes connection as the phone app; device actions
@@ -399,7 +429,7 @@ earlier mic-order hypothesis was wrong for this car.
   judged again when it ends, first frame included: speech if it varies as above or was all at or above
   800 RMS. That catches a quiet "Yes" with frame levels like 120, 260, 240.
 
-All timings are unchanged. The `car mic: …` log line ends with `floor=<rms>, threshold=<rms>` (the start
+This change left all timings as they were. The `car mic: …` log line ends with `floor=<rms>, threshold=<rms>` (the start
 threshold at the end of the recording), left out when fewer than two frames arrived.
 
 ## UI polish & live captions (v0.4.3)
@@ -417,7 +447,7 @@ threshold at the end of the recording), left out when fewer than two frames arri
   the library mirrors header end actions into the strip, and AARE 1.6.0 draws header end actions plus
   the strip (its main branch fixed that with `ifEmpty`), so an end header action shows twice there.
   Pane action: mic icon + "Talk", stop-square icon + "Stop" with `CarColor.RED` background while
-  listening (pane body actions allow a background colour). No leading row images (height on 800x480).
+  listening or thinking (pane body actions allow a background colour). No leading row images (height on 800x480).
 - Verified in AARE 1.6.0 preview on a test phone: header + app icon + one New chat + red Stop.
   Not verified: Google's Android Auto host may limit a task to about five template steps, which changing
   row titles/counts would use up in one or two turns.
@@ -448,8 +478,11 @@ and no `android:allowAudioPlaybackCapture="false"` in the manifest the default i
 
 While the reply plays, `CarVoiceController` holds `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK` (same
 attributes), so the music the host is copying ducks. Focus is requested when the player starts and
-given back on completion, error, prepare failure, cancellation/barge-in and `stopPlayback()`.
-`CarMicRecorder`'s transient-exclusive recording focus is unchanged; it is always given back in its
+given back on completion, error, prepare failure, cancellation/barge-in and `stopPlayback()`. Losing it to
+another app (e.g. a call; not a request to duck) ends the playback, the text stays.
+`CarMicRecorder` holds transient-exclusive recording focus; losing that ends the recording as `Cancelled`. A host that
+itself takes audio focus when it opens the microphone would therefore cancel every recording: not seen, but to be
+checked in a car. The focus is always given back in its
 `finally`, before transcription or the phone-microphone fallback, which holds its own (since v0.5.0
 `VoiceRecorder` requests the same focus itself), so the two never overlap. Both recorders take the
 session's `StopToken`, created before "Listening…" is shown. The phone app (`VoiceViewModel`) keeps `USAGE_ASSISTANT`: AARE opens
@@ -457,7 +490,8 @@ an assistant that has a car app (Hermes does) as that car app (`CarRuntime` →
 `ACTION_VOICE_COMMAND`), never as the phone assistant session, so the phone path does not play in the car.
 
 Silent failures are now logged (tag `HermesVoice`, no reply text or tokens): TTS fetch failure
-(exception type + server message / HTTP code), MediaPlayer error (`what`, `extra`), prepare failure,
+(exception type, plus the HTTP status if there is one; never the message, which can hold the
+server's address), MediaPlayer error (`what`, `extra`), prepare failure,
 focus not granted, plus one line each when playback starts (duration) and ends.
 
 **What to check in the car (AARE):** AARE → Car audio is set up (a method is available: the

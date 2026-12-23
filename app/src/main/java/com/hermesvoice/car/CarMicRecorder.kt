@@ -6,13 +6,17 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import androidx.car.app.CarContext
 import androidx.car.app.media.CarAudioRecord
 import androidx.core.content.ContextCompat
 import com.hermesvoice.AdaptiveSpeechLevel
+import com.hermesvoice.FocusHold
 import com.hermesvoice.PcmFrameAssembler
+import com.hermesvoice.PcmTrim
 import com.hermesvoice.RecordingResult
 import com.hermesvoice.StopToken
 import com.hermesvoice.VoiceEndpointer
@@ -54,6 +58,8 @@ sealed class CarMicOutcome {
  *
  * Car microphones differ widely in gain, so the speech level adapts to the stream's noise floor
  * ([AdaptiveSpeechLevel]); the dropped leading silence still counts towards that floor.
+ *
+ * Losing audio focus (e.g. to a phone call) ends the recording as [RecordingResult.Cancelled].
  *
  * Each recording logs one summary line (byte/sample counts, peak, max RMS, outcome, noise floor and
  * speech threshold; never audio).
@@ -98,12 +104,17 @@ class CarMicRecorder(
         }
 
         val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val focusLost = StopToken()
         val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ASSISTANT)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
+            )
+            .setOnAudioFocusChangeListener(
+                { change -> if (FocusHold.isLoss(change)) focusLost.request() },
+                Handler(Looper.getMainLooper()),
             )
             .build()
         audioManager?.requestAudioFocus(focusRequest)
@@ -112,7 +123,7 @@ class CarMicRecorder(
         val startMs = SystemClock.elapsedRealtime()
         var outcome: CarMicOutcome? = null
         try {
-            recordFrom(record, startMs, diag, stop, onLevel).also { outcome = it }
+            recordFrom(record, startMs, diag, stop, focusLost, onLevel).also { outcome = it }
         } finally {
             audioManager?.abandonAudioFocusRequest(focusRequest)
             onLevel(0f)
@@ -136,10 +147,11 @@ class CarMicRecorder(
         startMs: Long,
         diag: Diag,
         stop: StopToken,
+        focusLost: StopToken,
         onLevel: (Float) -> Unit,
     ): CarMicOutcome = coroutineScope {
         val stats = diag.stats
-        val endpointer = VoiceEndpointer(adaptiveLevel = diag.level)
+        val endpointer = VoiceEndpointer(adaptiveLevel = diag.level, silenceToStopMs = SILENCE_TO_STOP_MS)
         val assembler = PcmFrameAssembler(CHUNK_SAMPLES)
         val decoder = Pcm16LeDecoder()
         val watch = CarMicWatch(startMs)
@@ -160,15 +172,25 @@ class CarMicRecorder(
             }
         }
 
-        fun flatten(): ShortArray {
-            val out = ShortArray(totalSamples)
+        fun flatten(frames: List<ShortArray> = chunks): ShortArray {
+            val out = ShortArray(frames.sumOf { it.size })
             var offset = 0
-            for (chunk in chunks) {
+            for (chunk in frames) {
                 chunk.copyInto(out, offset)
                 offset += chunk.size
             }
             return out
         }
+
+        fun flattenTrimmed(): ShortArray =
+            flatten(
+                PcmTrim.trimFrames(
+                    chunks,
+                    thresholdRms = diag.level.releaseThresholdRms,
+                    speechDetectedIndex = endpointer.speechDetectedAtIndex,
+                    endedOnSilence = !endpointer.endedAtMaxDuration,
+                ),
+            )
 
         fun flushRemainder() {
             // Only once the endpointer runs: before the first sound everything is dropped silence.
@@ -218,6 +240,9 @@ class CarMicRecorder(
 
         // The turn was cancelled while the read is blocked: let the read go.
         val cancelWatch = stopOnCancel(::stopOnce)
+        // Only now that it has started: stopOnce() does nothing before, and a listener fires once.
+        stop.onStop { stopOnce() }
+        focusLost.onStop { stopOnce() }
         val watchdog = launch {
             var stopSeen = false
             while (isActive) {
@@ -228,8 +253,7 @@ class CarMicRecorder(
                     stopOnce()
                     break
                 }
-                // Stop pressed while the read is blocked (a car sending nothing): unblock it,
-                // after giving a flowing stream one tick to notice the request itself.
+                // Fallback for a Stop whose listener did not get to end the recording.
                 if (stop.isRequested) {
                     if (stopSeen) {
                         stopOnce()
@@ -245,8 +269,12 @@ class CarMicRecorder(
                 val read = try {
                     record.read(readBuf, 0, readBuf.size)
                 } catch (e: Exception) {
-                    // The watchdog or a Stop ended the recording under the read.
+                    // The watchdog, a Stop or a lost audio focus ended the recording under the read.
                     if (stopIssued.get()) -1 else throw e
+                }
+                if (focusLost.isRequested) {
+                    diag.reason = "audio focus lost"
+                    return@coroutineScope CarMicOutcome.Result(RecordingResult.Cancelled)
                 }
                 verdict.get()?.let { return@coroutineScope finishOnVerdict(it) }
                 if (read < 0) {
@@ -260,7 +288,7 @@ class CarMicRecorder(
                     diag.reason = "host ended the stream"
                     return@coroutineScope if (totalSamples > 0 && endpointer.speechDetected) {
                         flushRemainder()
-                        CarMicOutcome.Result(RecordingResult.Recorded(flatten()))
+                        CarMicOutcome.Result(RecordingResult.Recorded(flattenTrimmed()))
                     } else {
                         CarMicOutcome.Result(RecordingResult.Cancelled)
                     }
@@ -298,7 +326,7 @@ class CarMicRecorder(
                         VoiceEndpointer.Decision.CONTINUE -> Unit
                         VoiceEndpointer.Decision.DONE -> {
                             flushRemainder()
-                            return@coroutineScope CarMicOutcome.Result(RecordingResult.Recorded(flatten()))
+                            return@coroutineScope CarMicOutcome.Result(RecordingResult.Recorded(flattenTrimmed()))
                         }
                         VoiceEndpointer.Decision.NO_SPEECH_TIMEOUT -> {
                             return@coroutineScope CarMicOutcome.Result(
@@ -332,6 +360,9 @@ class CarMicRecorder(
         const val CHUNK_SAMPLES = 1600 // 100 ms at 16 kHz
         const val LEVEL_FULL_SCALE_RMS = 5000.0
         const val WATCH_TICK_MS = 250L
+
+        /** Longer than the phone's: cabin noise and the car link make pauses less clear-cut. */
+        const val SILENCE_TO_STOP_MS = 900L
 
         fun describe(outcome: CarMicOutcome?): String = when (outcome) {
             null -> "aborted"
