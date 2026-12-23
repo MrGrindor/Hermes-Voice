@@ -2,27 +2,22 @@ package com.hermesvoice
 
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
 import org.json.JSONObject
-import java.io.IOException
 import java.net.URLEncoder
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 
 open class HermesException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
@@ -40,6 +35,12 @@ class HermesClient(
 ) {
     /** Serialises refreshes: the refresh token rotates, so two concurrent refreshes would race. */
     private val refreshMutex = Mutex()
+
+    /**
+     * Refreshes outlive the caller: a cancelled caller stops waiting at once, but the rotated
+     * refresh token in the response must still be stored or the user is signed out.
+     */
+    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // Redirects are never followed so a bearer token cannot be forwarded to another origin.
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -63,6 +64,8 @@ class HermesClient(
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
+    private val gatewayTurns = GatewayTurnRunner(wsClient, settings)
+
     // ---- Sign-in ---------------------------------------------------------------------------
 
     /** One-time exchange of the loopback authorization [code] for tokens (PKCE [codeVerifier]). */
@@ -71,10 +74,9 @@ class HermesClient(
             val body = JSONObject()
                 .put("code", code)
                 .put("code_verifier", codeVerifier)
-            val response = executeRaw(
-                httpClient,
+            val response = httpClient.newCall(
                 jsonRequest("${settings.normalizedBaseUrl()}/auth/native/token", body = body.toString()),
-            )
+            ).awaitRaw()
             if (!response.isSuccessful) {
                 throw HermesException(extractError(response.code, response.body, "Sign-in failed"))
             }
@@ -164,87 +166,7 @@ class HermesClient(
             .url("${settings.webSocketBaseUrl()}/api/ws?ticket=$encodedTicket")
             .build()
 
-        val gateway = GatewayConnection(onDelta, onStatus)
-        gateway.open(wsClient, wsRequest)
-        try {
-            gateway.awaitReady(GATEWAY_READY_TIMEOUT_MS)
-            // Advertise client capabilities before session calls (FIFO over the WebSocket).
-            gateway.send("client.capabilities", JSONObject().put("server_requests", true))
-            val sessionId = resumeSavedSession(gateway) ?: createSession(gateway)
-            val reply = submitPrompt(gateway, sessionId, promptText)
-            if (reply.isBlank()) {
-                throw HermesException("Hermes returned an empty reply")
-            }
-            reply
-        } finally {
-            gateway.close()
-        }
-    }
-
-    /** Returns the saved session id if the gateway still knows it; otherwise forgets it. */
-    private suspend fun resumeSavedSession(gateway: GatewayConnection): String? {
-        val savedSessionId = settings.sessionId.trim()
-        if (savedSessionId.isEmpty()) return null
-        try {
-            val response = gateway.call(
-                method = "session.resume",
-                params = JSONObject().put("session_id", savedSessionId),
-                timeoutMs = RPC_TIMEOUT_MS,
-            )
-            val result = response.optJSONObject("result")
-            if (!hasRpcError(response) && result?.optString("session_id") == savedSessionId) {
-                return savedSessionId
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // Resume failure is not fatal: fall through and start a fresh session.
-        }
-        settings.clearSession()
-        return null
-    }
-
-    private suspend fun createSession(gateway: GatewayConnection): String {
-        val params = JSONObject()
-            .put("source", "tui")
-            .put("request_id", uuid4Hex())
-            .put(
-                "client",
-                JSONObject()
-                    .put("name", CLIENT_NAME)
-                    .put("version", CLIENT_PROTOCOL_VERSION)
-            )
-        val response = gateway.call("session.create", params, RPC_TIMEOUT_MS)
-        if (hasRpcError(response)) {
-            throw HermesException(extractRpcError(response, "Failed to create session"))
-        }
-        val sessionId = response.optJSONObject("result")?.optString("session_id", "").orEmpty()
-        if (sessionId.isEmpty()) {
-            throw HermesException("Gateway returned no session_id")
-        }
-        settings.sessionId = sessionId
-        return sessionId
-    }
-
-    /** Submits the prompt and waits for the streamed reply; the turn timeout starts at submit. */
-    private suspend fun submitPrompt(
-        gateway: GatewayConnection,
-        sessionId: String,
-        promptText: String,
-    ): String = try {
-        withTimeout(TURN_TIMEOUT_MS) {
-            val params = JSONObject()
-                .put("session_id", sessionId)
-                .put("text", promptText)
-                .put("submission_id", uuid4Hex())
-            val response = gateway.call("prompt.submit", params, RPC_TIMEOUT_MS)
-            if (hasRpcError(response)) {
-                throw HermesException(extractRpcError(response, "Prompt rejected"))
-            }
-            gateway.awaitReply()
-        }
-    } catch (e: TimeoutCancellationException) {
-        throw HermesException("Hermes took too long to answer", e)
+        gatewayTurns.run(wsRequest, promptText, onDelta, onStatus)
     }
 
     // ---- Tokens ----------------------------------------------------------------------------
@@ -273,10 +195,9 @@ class HermesClient(
         val accessToken = settings.accessToken.trim()
         if (accessToken.isEmpty()) return@withContext
         try {
-            val response = executeRaw(
-                httpClient,
+            val response = httpClient.newCall(
                 jsonRequest("${settings.normalizedBaseUrl()}/api/auth/me", accessToken = accessToken),
-            )
+            ).awaitRaw()
             if (!response.isSuccessful) return@withContext
             val json = parseJsonOrNull(response.body) ?: return@withContext
             val primary = json.optNonNullString("email")
@@ -307,7 +228,7 @@ class HermesClient(
         if (!isTokenExpiringOrMissing()) {
             return settings.accessToken
         }
-        val refreshed = refreshMutex.withLock {
+        val refreshed = refreshLocked {
             // Re-check under the lock: another coroutine may have refreshed meanwhile.
             !isTokenExpiringOrMissing() || performRefreshLocked()
         }
@@ -319,15 +240,20 @@ class HermesClient(
     }
 
     private suspend fun refreshAuthAfter401(failedAccessToken: String): Boolean =
-        refreshMutex.withLock {
+        refreshLocked {
             // Single-flight: if another coroutine already rotated the token, reuse it instead of
             // sending a second refresh with a rotating refresh token.
             val current = settings.accessToken
             (current.isNotBlank() && current != failedAccessToken) || performRefreshLocked()
         }
 
+    private suspend fun refreshLocked(refresh: suspend () -> Boolean): Boolean {
+        currentCoroutineContext().ensureActive()
+        return refreshScope.async { refreshMutex.withLock { refresh() } }.await()
+    }
+
     /** Must be called with [refreshMutex] held. */
-    private fun performRefreshLocked(): Boolean {
+    private suspend fun performRefreshLocked(): Boolean {
         val refreshToken = settings.refreshToken.trim()
         if (refreshToken.isEmpty()) {
             return false
@@ -335,10 +261,9 @@ class HermesClient(
         val body = JSONObject()
             .put("refresh_token", refreshToken)
             .put("provider", settings.tokenProvider)
-        val response = executeRaw(
-            httpClient,
+        val response = httpClient.newCall(
             jsonRequest("${settings.normalizedBaseUrl()}/auth/native/refresh", body = body.toString()),
-        )
+        ).awaitRaw()
         return when {
             response.isSuccessful -> {
                 val json = parseJsonOrNull(response.body)
@@ -375,14 +300,14 @@ class HermesClient(
         buildRequest: (accessToken: String) -> Request,
     ): String {
         val accessToken = ensureFreshAccessToken()
-        var response = executeRaw(client, buildRequest(accessToken))
+        var response = client.newCall(buildRequest(accessToken)).awaitRaw()
         if (response.code == 401) {
             val refreshed = refreshAuthAfter401(accessToken)
             val newAccessToken = settings.accessToken
             if (!refreshed || newAccessToken.isBlank()) {
                 expireSession()
             }
-            response = executeRaw(client, buildRequest(newAccessToken))
+            response = client.newCall(buildRequest(newAccessToken)).awaitRaw()
             if (response.code == 401) {
                 expireSession()
             }
@@ -391,26 +316,6 @@ class HermesClient(
             throw HermesException(extractError(response.code, response.body, "Request failed"))
         }
         return response.body
-    }
-
-    private class RawResponse(
-        val code: Int,
-        val isSuccessful: Boolean,
-        val body: String,
-    )
-
-    private fun executeRaw(client: OkHttpClient, request: Request): RawResponse {
-        return try {
-            client.newCall(request).execute().use { response ->
-                RawResponse(
-                    code = response.code,
-                    isSuccessful = response.isSuccessful,
-                    body = response.body?.string().orEmpty(),
-                )
-            }
-        } catch (e: IOException) {
-            throw HermesException("Could not reach server: ${e.message ?: "network error"}", e)
-        }
     }
 
     /** JSON request: POST when [body] is given, GET otherwise; bearer auth when [accessToken] is given. */
@@ -452,11 +357,6 @@ class HermesClient(
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val EXPIRY_LEEWAY_SECONDS = 120L
-        private const val GATEWAY_READY_TIMEOUT_MS = 15_000L
-        private const val RPC_TIMEOUT_MS = 15_000L
-        private const val TURN_TIMEOUT_MS = 120_000L
-        private const val CLIENT_NAME = "hermes-voice"
-        private const val CLIENT_PROTOCOL_VERSION = "0.1.0"
 
         /** "primary · provider", just "primary", or "" when there is nothing to show. */
         internal fun formatAccountLabel(primary: String, provider: String): String = when {
@@ -494,194 +394,3 @@ class HermesClient(
         }
     }
 }
-
-/**
- * One gateway WebSocket for a single turn: JSON-RPC 2.0 requests from the client, `event`
- * notifications from the server (streamed reply text, run status) and the turn's final reply.
- */
-private class GatewayConnection(
-    private val onDelta: (String) -> Unit,
-    private val onStatus: (String) -> Unit,
-) : WebSocketListener() {
-    private val nextRpcId = AtomicLong(0L)
-    private val ready = CompletableDeferred<Unit>()
-    private val reply = CompletableDeferred<String>()
-    private val pendingRpc = ConcurrentHashMap<Long, CompletableDeferred<JSONObject>>()
-    private val streamedTextLock = Any()
-    private val streamedText = StringBuilder()
-    private lateinit var socket: WebSocket
-
-    fun open(client: OkHttpClient, request: Request) {
-        socket = client.newWebSocket(request, this)
-    }
-
-    fun close() {
-        socket.close(1000, "done")
-    }
-
-    suspend fun awaitReady(timeoutMs: Long) {
-        try {
-            withTimeout(timeoutMs) { ready.await() }
-        } catch (e: TimeoutCancellationException) {
-            throw HermesException("Gateway did not become ready in time", e)
-        }
-    }
-
-    suspend fun awaitReply(): String = reply.await()
-
-    /** Sends a request without waiting for (or tracking) its response. */
-    fun send(method: String, params: JSONObject) {
-        if (!socket.send(requestFrame(nextRpcId.incrementAndGet(), method, params))) {
-            throw HermesException("Failed to send $method")
-        }
-    }
-
-    suspend fun call(method: String, params: JSONObject, timeoutMs: Long): JSONObject {
-        val id = nextRpcId.incrementAndGet()
-        val response = CompletableDeferred<JSONObject>()
-        pendingRpc[id] = response
-        if (!socket.send(requestFrame(id, method, params))) {
-            pendingRpc.remove(id)
-            throw HermesException("Failed to send $method")
-        }
-        return try {
-            withTimeout(timeoutMs) { response.await() }
-        } catch (e: TimeoutCancellationException) {
-            pendingRpc.remove(id)
-            throw HermesException("Timed out waiting for $method", e)
-        }
-    }
-
-    override fun onMessage(webSocket: WebSocket, text: String) {
-        val frame = parseJsonOrNull(text) ?: return
-        if (frame.has("method")) {
-            if (frame.optString("method", "") == "event") {
-                frame.optJSONObject("params")?.let(::handleEvent)
-                return
-            }
-            if (frame.has("id") && !frame.has("result") && !frame.has("error")) {
-                rejectServerRequest(webSocket, frame.get("id"))
-                return
-            }
-        }
-        if (frame.has("id") && (frame.has("result") || frame.has("error"))) {
-            val id = frame.optLong("id", Long.MIN_VALUE)
-            if (id != Long.MIN_VALUE) {
-                pendingRpc.remove(id)?.complete(frame)
-            }
-        }
-    }
-
-    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-        val detail = response?.let { "HTTP ${it.code}: ${it.message}" } ?: t.message
-        failAll(HermesException("WebSocket error: ${detail ?: t.javaClass.simpleName}", t))
-    }
-
-    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-        webSocket.close(1000, null)
-        if (!reply.isCompleted) {
-            val suffix = if (reason.isNotBlank()) ": $reason" else ""
-            failAll(HermesException("Connection closed ($code$suffix)"))
-        }
-    }
-
-    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-        if (!reply.isCompleted) {
-            failAll(HermesException("Connection closed ($code)"))
-        }
-    }
-
-    private fun handleEvent(params: JSONObject) {
-        val type = params.optString("type", "")
-        val payload = params.optJSONObject("payload") ?: JSONObject()
-        when (type) {
-            "gateway.ready" -> ready.complete(Unit)
-            "message.delta" -> appendStreamedText(payload.optString("text", ""))
-            "message.complete" -> {
-                val finalText = payload.optString("text", "").ifEmpty { streamedTextSoFar() }
-                reply.complete(finalText)
-            }
-            "run.failed", "run.cancelled" -> {
-                val message = payload.optString("error", "")
-                    .ifBlank { payload.optString("message", "") }
-                    .ifBlank { streamedTextSoFar() }
-                    .ifBlank { if (type == "run.cancelled") "Run cancelled" else "Run failed" }
-                reply.completeExceptionally(HermesException(message))
-            }
-            "tool.start" -> onStatus("Working…")
-        }
-    }
-
-    private fun appendStreamedText(chunk: String) {
-        if (chunk.isEmpty()) return
-        val snapshot = synchronized(streamedTextLock) {
-            streamedText.append(chunk)
-            streamedText.toString()
-        }
-        onDelta(snapshot)
-    }
-
-    private fun streamedTextSoFar(): String = synchronized(streamedTextLock) { streamedText.toString() }
-
-    /** Server->client JSON-RPC requests are not supported: reply immediately so the agent fails fast. */
-    private fun rejectServerRequest(webSocket: WebSocket, id: Any) {
-        val response = JSONObject()
-            .put("jsonrpc", "2.0")
-            .put("id", id)
-            .put(
-                "error",
-                JSONObject()
-                    .put("code", -32601)
-                    .put("message", "not supported by hermes-voice")
-            )
-        webSocket.send(response.toString())
-    }
-
-    private fun failAll(error: Throwable) {
-        if (!ready.isCompleted) ready.completeExceptionally(error)
-        if (!reply.isCompleted) reply.completeExceptionally(error)
-        for ((_, response) in pendingRpc) {
-            if (!response.isCompleted) response.completeExceptionally(error)
-        }
-        pendingRpc.clear()
-    }
-
-    private fun requestFrame(id: Long, method: String, params: JSONObject): String =
-        JSONObject()
-            .put("jsonrpc", "2.0")
-            .put("id", id)
-            .put("method", method)
-            .put("params", params)
-            .toString()
-}
-
-private fun hasRpcError(frame: JSONObject): Boolean =
-    frame.has("error") && !frame.isNull("error")
-
-private fun extractRpcError(frame: JSONObject, fallback: String): String {
-    val error = frame.optJSONObject("error") ?: return fallback
-    val message = error.optNonNullString("message")
-    val code = error.optInt("code", 0)
-    return when {
-        message.isNotEmpty() -> message
-        code != 0 -> "$fallback (code $code)"
-        else -> fallback
-    }
-}
-
-/** Trimmed string value, or "" when the key is missing or JSON null (optString would give "null"). */
-private fun JSONObject.optNonNullString(key: String): String {
-    if (!has(key) || isNull(key)) return ""
-    return optString(key, "").trim()
-}
-
-private fun parseJsonOrNull(text: String): JSONObject? {
-    if (text.isBlank()) return null
-    return try {
-        JSONObject(text)
-    } catch (_: Exception) {
-        null
-    }
-}
-
-private fun uuid4Hex(): String = UUID.randomUUID().toString().replace("-", "")

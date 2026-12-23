@@ -5,7 +5,6 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -196,9 +195,8 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 WavEncoder.encode(pcm, VoiceRecorder.SAMPLE_RATE)
             }
             hermesClient.transcribe(wavBytes)
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
+            rethrowIfCancelled(e)
             showError(e.message ?: "Transcription failed", canRetry = false)
             return
         }
@@ -276,9 +274,8 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     completedExchangeSeq = it.completedExchangeSeq + 1,
                 )
             }
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
+            rethrowIfCancelled(e)
             showError(e.message ?: "Request failed", canRetry = true)
         }
     }
@@ -326,17 +323,15 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 file.writeBytes(audio.bytes)
                 file
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            rethrowIfCancelled(e)
             return
         }
 
         try {
             playAudioFile(tempFile)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            rethrowIfCancelled(e)
         }
     }
 

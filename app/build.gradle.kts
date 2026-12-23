@@ -24,8 +24,8 @@ android {
         // GrapheneOS supports recent Pixels only; 28 keeps older AOSP phones working too.
         minSdk = 28
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.4.8"
+        versionCode = 14
+        versionName = "0.4.9"
     }
 
     signingConfigs {
@@ -89,4 +89,6 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    // android.jar only has throwing stubs of org.json for JVM tests.
+    testImplementation(libs.json)
 }

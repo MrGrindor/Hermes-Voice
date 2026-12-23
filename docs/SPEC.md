@@ -148,7 +148,9 @@ Use this (after login) for "Save & test".
 4. Send `{"jsonrpc":"2.0","id":N,"method":"client.capabilities","params":{"server_requests":true}}`.
 5. **Session**: if a saved `session_id` exists, send `session.resume` with `{"session_id":"<id>"}` and wait for
    its response (id match, timeout 15 s). Success if the result contains the same `session_id` (it returns the
-   full snapshot). If it errors (e.g. not found / permission denied / timeout) → clear it and create a new one:
+   full snapshot). If the gateway answers with an error (e.g. not found / permission denied) or another id →
+   clear it and create a new one. A timeout or lost connection is not an answer: the turn fails and the saved
+   id is kept (since v0.4.9), so a network blip does not lose the conversation. Creating a session:
    ```json
    {"jsonrpc":"2.0","id":N,"method":"session.create","params":{
       "source":"tui","request_id":"<uuid4 hex>","client":{"name":"hermes-voice","version":"0.1.0"}}}
@@ -161,11 +163,22 @@ Use this (after login) for "Save & test".
    ```
    `submission_id` is **required** by the gateway (omitting it → `-32601`/`4001 invalid_params`). `text` and
    `submission_id` are the only params to send (do **not** send `surface`).
-   → result `{"admission_id":"…","status":"queued"|"streaming"|…, …}`.
+   → result `{"admission_id":"…","status":"queued"|"started"|…,"execution_generation":<int|null>, …}`
+   (the generation is null while the prompt is queued).
 7. **Read events** (frames with `"method":"event"`; `params.type` + `params.payload`):
+   - The session's viewers receive **every** turn's events, stamped with `params.admission_id` and
+     `params.execution_generation` (`message.complete` repeats the id in its payload). Only events of our own
+     `admission_id` count; those naming another one are ignored, those without one are accepted. Turn events
+     arriving between `prompt.submit` and its response are held and then filtered; earlier ones are dropped.
    - `message.delta` → `payload.text` appended to the streaming reply (show it live).
-   - `message.complete` → done; final text = `payload.text` (fall back to accumulated deltas). Stop waiting.
-   - `run.failed` / `run.cancelled` → done with error (payload `error` if present; else the accumulated text).
+   - `message.complete` → done. It also reports failures: anything but `outcome` absent/`completed`, `status`
+     absent/`complete` and no `error` is an error, never a reply (`outcome`: `failed`, `cancelled`, `unknown`…;
+     `status`: `error`, `interrupted`). Message: `error`, `error_surface.message`, then `text` (not for a
+     stopped turn, where it is the partial answer) or `warning`. Otherwise final text = `payload.text` (fall
+     back to accumulated deltas).
+   - `run.failed` / `run.cancelled` (not sent by the current gateway) → done with error (payload `error` if
+     present; else the accumulated text).
+   - Any field may be JSON `null`, which counts as absent (`message.delta` uses `text: null` as a segment break).
    - `session.info`, `session.usage`, `thinking.delta`, `agent.step`, `message.start`, `tool.start`,
      `tool.complete`, `cron.changed`, `sessions.changed`, `platforms.changed`, `model_catalog.changed`,
      `gateway.ready` → ignore (or show "Working…" on tool events).
@@ -175,11 +188,18 @@ Use this (after login) for "Save & test".
      JSON-RPC error so the agent fails fast instead of waiting (exactly these three fields, no `method` field):
      `{"jsonrpc":"2.0","id":<their id>,"error":{"code":-32601,"message":"not supported by hermes-voice"}}`.
    - Turn timeout: 120 s from `prompt.submit` → fail with "Hermes took too long to answer".
-8. Close the socket when done. One WebSocket per turn is fine (connect → resume → submit → wait → close).
+   - **Stopping**: closing the socket does not stop a turn. When the user cancels or the turn times out, first
+     send `session.interrupt` `{"session_id","execution_generation"}` (the generation from our events or the
+     submit response), or, when our prompt is still queued and has no generation,
+     `prompt.cancel` `{"session_id","admission_id"}`. Wait at most 2 s for the submit response if it is still
+     outstanding and 2 s for the answer.
+8. Close the socket when done (after a cancel, timeout or failure: drop it with `cancel()`). One WebSocket per turn is fine (connect → resume → submit → wait → close).
    A reply may legitimately be empty text — treat as an error message for the UI.
 
 Transport details: use `okhttp3.OkHttpClient` with `pingInterval(20s)`, `readTimeout` long enough (0 default for
 WS is fine; set connect/read timeouts for HTTP calls only). Run all blocking work on `Dispatchers.IO`.
+HTTP calls are enqueued and cancelled with their coroutine; only a token refresh runs to completion, because its
+response carries the rotated refresh token. Generic `catch` blocks check for cancellation before they touch UI state.
 Use a `Channel`/`LinkedBlockingQueue` or `CompletableDeferred` map keyed by request id inside the
 `WebSocketListener` (`onMessage`, `onFailure`, `onClosed`); convert failures into exceptions the ViewModel shows.
 Note the gateway is fine with one JSON message per WebSocket text frame.
@@ -328,6 +348,8 @@ MainActivity.kt        Assist overlay activity: Compose UI + permissions + orche
 VoiceViewModel.kt      State machine (UiState), calls HermesClient / VoiceRecorder / DeviceActions
 SettingsActivity.kt    Settings form (also Compose) + "Save & test"
 HermesClient.kt        login, wsTicket, transcribe(WAV), speak(text), runTurn(text, sessionId, onDelta)
+GatewayTurnRunner.kt   one turn over the gateway WebSocket: resume/create, submit, stop on cancel/timeout
+GatewayTurn.kt         which events belong to our prompt, and how the turn ended (pure, JVM-tested)
 VoiceRecorder.kt       AudioRecord loop using VoiceEndpointer; returns ShortArray or NO_SPEECH
 VoiceEndpointer.kt     pure VAD state machine
 WavEncoder.kt          pure WAV encoding

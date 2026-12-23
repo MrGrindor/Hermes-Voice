@@ -172,7 +172,7 @@ object ServerUrl {
     }
 }
 
-class SettingsStore(context: Context) {
+class SettingsStore(context: Context) : SessionIdStore {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -195,7 +195,7 @@ class SettingsStore(context: Context) {
     var autoListen: Boolean by booleanPref(KEY_AUTO_LISTEN, false)
 
     // App state.
-    var sessionId: String by stringPref(KEY_SESSION_ID)
+    override var sessionId: String by stringPref(KEY_SESSION_ID)
     var remindersJson: String by stringPref(KEY_REMINDERS, "[]")
     var askedNotificationPermission: Boolean by booleanPref(KEY_ASKED_NOTIFICATIONS, false)
 
@@ -205,7 +205,7 @@ class SettingsStore(context: Context) {
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank() && hasAuth
 
-    fun clearSession() {
+    override fun clearSession() {
         sessionId = ""
     }
 

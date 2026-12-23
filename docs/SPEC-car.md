@@ -273,7 +273,7 @@ tested by `CarMicDiagnosticsTest`.
   from `AppInfo.create` otherwise, and Gearslip rejects the app at `getAppInfo`. Found by
   running the Gearslip CarPreview harness on the test phone.
 - `CarVoiceController` uses `applicationContext`, a `CoroutineExceptionHandler`, a bounded
-  (400 ms) join of a cancelled job, and `ensureActive()` after the blocking agent turn, so a
+  (400 ms) join of a cancelled job, and `ensureActive()` after the agent turn and in its catch blocks, so a
   cancelled turn holds neither "Listening…" nor a stale state update. Car TTS temp files use the
   `cartts_` prefix so the phone app's `tts_` cleanup cannot delete them.
 - Exchange rows are kept to three (Status, You, Hermes + action result as the Hermes row's

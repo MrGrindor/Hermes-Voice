@@ -22,7 +22,7 @@ import com.hermesvoice.RecordingResult
 import com.hermesvoice.SettingsStore
 import com.hermesvoice.VoiceRecorder
 import com.hermesvoice.WavEncoder
-import kotlinx.coroutines.CancellationException
+import com.hermesvoice.rethrowIfCancelled
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -150,8 +150,8 @@ class CarVoiceController(context: CarContext) {
         }
 
         activeJob = scope.launch {
-            // Wait only briefly for a cancelled turn to let go of the microphone; a turn stuck in
-            // a blocking HTTP call must not hold "Listening…" hostage.
+            // Wait only briefly for a cancelled turn to let go of the microphone; one still
+            // being stopped on the server must not hold "Listening…" hostage.
             if (jobToJoin != null) {
                 withTimeoutOrNull(JOIN_TIMEOUT_MS) { jobToJoin.join() }
             }
@@ -221,9 +221,8 @@ class CarVoiceController(context: CarContext) {
                         }
                     }
                 }
-            } catch (e: CancellationException) {
-                throw e
             } catch (e: Exception) {
+                rethrowIfCancelled(e)
                 updateState {
                     it.copy(
                         phase = CarPhase.ERROR,
@@ -285,9 +284,8 @@ class CarVoiceController(context: CarContext) {
                 file.writeBytes(audio.bytes)
                 file
             }
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
+            rethrowIfCancelled(e)
             // The reply text stays on screen; say why it is silent. Never the reply text or tokens.
             Log.w(LOG_TAG, "car TTS fetch failed: ${describe(e)}")
             return
@@ -295,9 +293,8 @@ class CarVoiceController(context: CarContext) {
 
         try {
             playAudioFile(tempFile, text)
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
+            rethrowIfCancelled(e)
             // The text reply remains shown.
             Log.w(LOG_TAG, "car TTS playback failed: ${describe(e)}")
         }

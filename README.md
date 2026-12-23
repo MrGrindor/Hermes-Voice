@@ -218,7 +218,8 @@ export PATH="$JAVA_HOME/bin:$PATH"
   (state machine), `SettingsActivity`, `NativeAuth` (PKCE + loopback OAuth callback server), `NativeAuthFlow`
   (application-scoped OAuth state machine), `AuthCallbackService` (`dataSync` foreground service keeping the
   process awake during browser sign-in), `HermesClient`
-  (HTTP + WebSocket JSON-RPC), `VoiceRecorder` / `VoiceEndpointer` / `PcmFrameAssembler` / `WavEncoder`
+  (sign-in + audio HTTP), `GatewayTurnRunner` / `GatewayTurn` (one agent turn over the WebSocket JSON-RPC),
+  `VoiceRecorder` / `VoiceEndpointer` / `PcmFrameAssembler` / `WavEncoder`
   (audio), `Prompts`, `DeviceActionParser`, `DeviceActions`, `Reminders` (+ `ReminderReceiver`,
   `BootReceiver`), `SettingsStore`.
 - Tests: JVM unit tests covering PKCE / authorize URLs / loopback callback parsing & server (incl. state
