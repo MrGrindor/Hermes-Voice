@@ -2,6 +2,7 @@ package com.hermesvoice.car
 
 import com.hermesvoice.HermesException
 import com.hermesvoice.RecordingResult
+import com.hermesvoice.describeForLog
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

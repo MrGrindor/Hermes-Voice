@@ -96,6 +96,13 @@ internal object ActivityLaunch {
     private const val CHANNEL_ID = "phone_actions"
     private const val NOTIFICATION_ID = 1
 
+    /**
+     * Every notification gets its own tag, so a second one does not replace the first. The tag shows
+     * up in `dumpsys notification`, so it is only a counter with a fixed prefix: no text of the action.
+     */
+    private const val NOTIFICATION_TAG_PREFIX = "phone_action_"
+    private val notificationCounter = AtomicInteger()
+
     fun run(context: Context, intent: Intent, texts: LaunchTexts): ActionResult {
         if (intent.resolveActivity(context.packageManager) == null) return ActionResult(texts.failed, false)
         return launchOrOffer(
@@ -138,10 +145,11 @@ internal object ActivityLaunch {
             .setPublicVersion(builder("Tap to finish a phone action").build())
             .build()
         return try {
-            NotificationManagerCompat.from(context).notify("launch:$text", NOTIFICATION_ID, notification)
+            val tag = NOTIFICATION_TAG_PREFIX + notificationCounter.incrementAndGet()
+            NotificationManagerCompat.from(context).notify(tag, NOTIFICATION_ID, notification)
             true
         } catch (e: RuntimeException) {
-            Log.w(LOG_TAG, "tap-to-run notification failed: ${e.message}")
+            Log.w(LOG_TAG, "tap-to-run notification failed: ${describeForLog(e)}")
             false
         }
     }

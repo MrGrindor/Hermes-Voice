@@ -179,4 +179,13 @@ class VoiceEndpointerTest {
         repeat(11) { assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(silentFrame)) }
         assertEquals(VoiceEndpointer.Decision.DONE, ep.onFrame(silentFrame))
     }
+
+    @Test
+    fun anUtteranceAlreadyUnderWayOnlyNeedsItsEnd() {
+        val ep = VoiceEndpointer(speechAlreadyDetected = true)
+        repeat(11) { assertEquals(VoiceEndpointer.Decision.CONTINUE, ep.onFrame(silentFrame)) }
+        assertEquals(VoiceEndpointer.Decision.DONE, ep.onFrame(silentFrame))
+        assertFalse(ep.endedAtMaxDuration)
+        assertNull(ep.speechDetectedAtIndex)
+    }
 }

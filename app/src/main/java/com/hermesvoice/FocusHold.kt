@@ -106,7 +106,7 @@ private class SystemFocusRequester(
                 Log.w(LOG_TAG, "audio focus not granted ($result)")
             }
         } catch (e: Exception) {
-            Log.w(LOG_TAG, "audio focus request failed: ${e.message}")
+            Log.w(LOG_TAG, "audio focus request failed: ${describeForLog(e)}")
         }
     }
 
@@ -114,7 +114,7 @@ private class SystemFocusRequester(
         try {
             request?.let { audioManager?.abandonAudioFocusRequest(it) }
         } catch (e: Exception) {
-            Log.w(LOG_TAG, "audio focus release failed: ${e.message}")
+            Log.w(LOG_TAG, "audio focus release failed: ${describeForLog(e)}")
         }
     }
 }

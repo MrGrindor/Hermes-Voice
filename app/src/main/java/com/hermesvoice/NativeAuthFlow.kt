@@ -88,7 +88,7 @@ object NativeAuthFlow {
                 )
                 // CallbackServer already rejects a wrong state; re-checked here as defence in depth.
                 val stateOk = constantTimeEquals(callback.state, expectedState)
-                Log.i(LOG_TAG, "callback received, state ok=$stateOk, error=${callback.error ?: "none"}")
+                Log.i(LOG_TAG, "callback received, state ok=$stateOk, error=${!callback.error.isNullOrBlank()}")
 
                 if (!stateOk) {
                     failFlow(flowId, appContext, "Sign-in failed (state mismatch)")
@@ -185,7 +185,7 @@ object NativeAuthFlow {
 
     private fun failFlow(flowId: Long, appContext: Context, message: String) {
         if (updateStateIfCurrent(flowId, AuthFlowState.Failed(message))) {
-            Log.i(LOG_TAG, "sign-in failed: $message")
+            Log.i(LOG_TAG, "sign-in failed")
             AuthCallbackService.stop(appContext, flowId)
         }
     }

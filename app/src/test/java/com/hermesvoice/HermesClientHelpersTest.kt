@@ -26,6 +26,20 @@ class HermesClientHelpersTest {
     }
 
     @Test
+    fun onlyStringErrorsOfTheServerAreShown() {
+        fun error(body: String, code: Int = 422) = HermesClient.extractError(code, body, "Request failed")
+        val fallback = "Request failed (HTTP 422)"
+        assertEquals(fallback, error("""{"detail":[{"loc":["body","code"],"msg":"bad","input":"secret"}]}"""))
+        assertEquals(fallback, error("""{"detail":{"input":"secret"},"error":{"input":"secret"},"message":["secret"]}"""))
+        assertEquals("Rate limited (429)", error("""{"detail":["secret"]}""", code = 429))
+        assertEquals("a string further on", "Nope", error("""{"detail":["secret"],"message":"Nope"}"""))
+        for (key in listOf("detail", "error", "message")) {
+            assertEquals(key, "Not allowed", error("""{"$key":" Not allowed "}"""))
+            assertEquals(key, "x".repeat(200), error("""{"$key":"${"x".repeat(500)}"}"""))
+        }
+    }
+
+    @Test
     fun connectedLabelHidesDefaultAndBlankLabels() {
         assertEquals("Connected as a@b.c · github", formatConnectedLabel(" a@b.c · github "))
         assertEquals("Connected", formatConnectedLabel(HermesClient.DEFAULT_CONNECTION_LABEL))

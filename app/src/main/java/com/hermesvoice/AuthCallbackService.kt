@@ -57,12 +57,12 @@ class AuthCallbackService : Service() {
                 startForeground(SignInNotifications.NOTIF_WAITING, notification)
             }
         } catch (e: SecurityException) {
-            Log.w(LOG_TAG, "Unable to start foreground auth service: ${e.message}")
+            Log.w(LOG_TAG, "Unable to start foreground auth service: ${describeForLog(e)}")
             leaveForeground(startId)
         } catch (e: IllegalStateException) {
             // Includes ForegroundServiceStartNotAllowedException. The sign-in itself goes on, only
             // without protection from being frozen in the background.
-            Log.w(LOG_TAG, "Unable to start foreground auth service: ${e.message}")
+            Log.w(LOG_TAG, "Unable to start foreground auth service: ${describeForLog(e)}")
             leaveForeground(startId)
         }
     }
@@ -82,9 +82,9 @@ class AuthCallbackService : Service() {
                 try {
                     ContextCompat.startForegroundService(context, command(context, ACTION_START))
                 } catch (e: IllegalStateException) {
-                    Log.w(LOG_TAG, "Unable to start AuthCallbackService: ${e.message}")
+                    Log.w(LOG_TAG, "Unable to start AuthCallbackService: ${describeForLog(e)}")
                 } catch (e: SecurityException) {
-                    Log.w(LOG_TAG, "Unable to start AuthCallbackService: ${e.message}")
+                    Log.w(LOG_TAG, "Unable to start AuthCallbackService: ${describeForLog(e)}")
                 }
             }
         }
@@ -102,7 +102,7 @@ class AuthCallbackService : Service() {
                     context.startService(command(context, ACTION_STOP))
                 } catch (e: IllegalStateException) {
                     // Refused only for an app in the background without a foreground service.
-                    Log.w(LOG_TAG, "AuthCallbackService not running on stop: ${e.message}")
+                    Log.w(LOG_TAG, "AuthCallbackService not running on stop: ${describeForLog(e)}")
                 }
             }
         }
@@ -160,7 +160,7 @@ internal object SignInNotifications {
                 .build()
             NotificationManagerCompat.from(context).notify(NOTIF_RESULT, notification)
         } catch (e: SecurityException) {
-            Log.w(LOG_TAG, "Unable to post sign-in result notification: ${e.message}")
+            Log.w(LOG_TAG, "Unable to post sign-in result notification: ${describeForLog(e)}")
         }
     }
 

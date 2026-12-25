@@ -48,6 +48,56 @@ class GatewayTurnTest {
     }
 
     @Test
+    fun structuredErrorsStayFailuresButAreNotShown() {
+        assertEquals(failed("Run failed"), parse("""{"error":[{"input":"secret"}]}"""))
+        assertEquals(failed("Run failed"), parse("""{"error":{"message":{"input":"secret"}}}"""))
+        assertEquals(failed("Run cancelled"), parse("""{"outcome":"cancelled","error":["secret"]}"""))
+        assertEquals(failed("x".repeat(200)), parse("""{"error":"${"x".repeat(500)}"}"""))
+        assertEquals(failed("x".repeat(200)), parse("""{"error":{"message":"${"x".repeat(500)}"}}"""))
+    }
+
+    @Test
+    fun structuredSurfaceWarningAndTextGiveTheGenericMessageNotJson() {
+        assertEquals(failed("Run failed"), parse("""{"status":"error","error_surface":{"message":{"input":"secret"}}}"""))
+        assertEquals(failed("Run failed"), parse("""{"status":"error","warning":["secret"]}"""))
+        assertEquals(failed("Run failed"), parse("""{"outcome":"failed","text":{"input":"secret"}}"""))
+        assertEquals(
+            failed("Run failed"),
+            parse("""{"outcome":"failed","text":["secret"],"warning":{"input":"secret"}}"""),
+        )
+        assertEquals(
+            failed("Run cancelled"),
+            parse("""{"outcome":"cancelled","warning":{"input":"secret"},"text":{"input":"secret"}}"""),
+        )
+    }
+
+    @Test
+    fun aNonStringErrorIsAFailureWhateverItHolds() {
+        for (error in listOf("""{}""", """{"message":null}""", """{"code":5}""", """["x"]""", "5", "true")) {
+            assertEquals("error $error", failed("Run failed"), parse("""{"outcome":"completed","error":$error}"""))
+        }
+        assertEquals("a blank string is no error", TurnResult.Reply("Hi"), parse("""{"text":"Hi","error":"  "}"""))
+    }
+
+    @Test
+    fun onlyStringMessagesOfRpcErrorsAreShown() {
+        fun rpcError(message: String) =
+            extractRpcError(JSONObject("""{"error":{"code":4001,"message":$message}}"""), "Prompt rejected")
+        assertEquals("Prompt rejected (code 4001)", rpcError("""[{"input":"secret"}]"""))
+        assertEquals("Prompt rejected (code 4001)", rpcError("""{"input":"secret"}"""))
+        assertEquals("queue_full", rpcError("\"queue_full\""))
+        assertEquals("x".repeat(200), rpcError("\"${"x".repeat(500)}\""))
+    }
+
+    @Test
+    fun optStringValueOnlyReadsStrings() {
+        val json = JSONObject("""{"s":"  abc ","null":null,"n":5,"b":true,"a":["x"],"o":{"x":"y"}}""")
+        assertEquals("abc", json.optStringValue("s"))
+        assertEquals("ab", json.optStringValue("s", maxLength = 2))
+        for (key in listOf("null", "n", "b", "a", "o", "missing")) assertEquals(key, "", json.optStringValue(key))
+    }
+
+    @Test
     fun stoppedTurnNeverShowsThePartialAnswer() {
         assertEquals(failed("Run cancelled"), parse("""{"text":"","outcome":"cancelled"}"""))
         assertEquals(

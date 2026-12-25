@@ -346,7 +346,7 @@ class CarMicRecorder(
             if (stats.bytes == 0L) {
                 CarMicOutcome.Unavailable
             } else {
-                CarMicOutcome.Result(RecordingResult.Error("Recording failed: ${e.message ?: "error"}"))
+                CarMicOutcome.Result(RecordingResult.Error("Recording failed"))
             }
         } finally {
             stopOnce()

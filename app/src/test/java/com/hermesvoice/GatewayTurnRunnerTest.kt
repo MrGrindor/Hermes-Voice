@@ -122,6 +122,8 @@ class GatewayTurnRunnerTest {
         assertFalse("already ended", "session.interrupt" in lost.methods)
         assertEquals("Rate limited", failure(gateway("run.failed", """{"error":null,"message":"Rate limited"}""")))
         assertEquals("Run cancelled", failure(gateway("run.cancelled", "{}")))
+        assertEquals("Run failed", failure(gateway("run.failed", """{"message":{"input":"secret"}}""")))
+        assertEquals("Run failed", failure(gateway("run.failed", """{"error":{"input":"secret"}}""")))
     }
 
     /** Starts a turn, cancels it once [submitted] completes, and returns after it has fully ended. */
@@ -716,6 +718,50 @@ class GatewayTurnRunnerTest {
         prepared.close()
     }
 
+    @Test
+    fun sessionReplacedDuringNotFoundResumeIsKeptAndTheTurnGetsItsOwn() {
+        // "old" again: the same id, but saved anew, which only the generation tells apart.
+        for (newer in listOf("newer", "old")) {
+            sessions.sessionId = "old"
+            val gateway = FakeGateway { method, req ->
+                when (method) {
+                    "session.resume" -> {
+                        sessions.clearSession()
+                        sessions.sessionId = newer
+                        error(req, "not_found", 4001, "not_found")
+                    }
+                    "prompt.submit" -> answer(req)
+                    else -> return@FakeGateway false
+                }
+                true
+            }
+            assertEquals("ok", runBlocking { run(gateway) })
+            assertEquals(newer, sessions.sessionId)
+            assertEquals(1, gateway.paramsOfAll("session.create").size)
+            assertEquals("s1", gateway.paramsOf("prompt.submit").getString("session_id"))
+        }
+    }
+
+    @Test
+    fun sessionChangedBeforeTheResumeIsLeftAlone() {
+        sessions.sessionId = "old"
+        val gateway = FakeGateway { method, req ->
+            when (method) {
+                "client.capabilities" -> {
+                    sessions.clearSession()
+                    sessions.sessionId = "newer"
+                }
+                "prompt.submit" -> answer(req)
+                else -> return@FakeGateway false
+            }
+            true
+        }
+        assertEquals("ok", runBlocking { run(gateway) })
+        assertFalse("session.resume" in gateway.methods)
+        assertTrue("session.create" in gateway.methods)
+        assertEquals("newer", sessions.sessionId)
+    }
+
     private fun GatewayTurnRunner.turnOn(prepared: PreparedTurn): String = runBlocking {
         withTimeout(20_000L) { run(request, "hi", {}, {}, prepared = prepared) }
     }
@@ -991,5 +1037,208 @@ class GatewayTurnRunnerTest {
             caller.cancelAndJoin()
         }
         assertTrue(gateway.cancelled)
+    }
+
+    private fun GatewayTurnRunner.turnAs(
+        profile: String,
+        voiceTurn: Boolean = false,
+        prepared: PreparedTurn? = null,
+    ): String = runBlocking {
+        withTimeout(20_000L) {
+            run(request, "hi", {}, {}, voiceTurn = voiceTurn, prepared = prepared, profile = profile)
+        }
+    }
+
+    private fun GatewayTurnRunner.prepareAs(profile: String): PreparedTurn = runBlocking {
+        withTimeout(20_000L) { prepare(request, profile = profile) }
+    }
+
+    /** The `profile` of each [method] request; null where the key is absent. */
+    private fun FakeGateway.profilesOf(method: String): List<Any?> = paramsOfAll(method).map { it.opt("profile") }
+
+    /** Refuses [method] whenever it carries one of [unknownFields], as a gateway too old to know them. */
+    private fun refusing(method: String, vararg unknownFields: String) = FakeGateway { name, req ->
+        when {
+            name == method && unknownFields.any { req.getJSONObject("params").has(it) } ->
+                error(req, "invalid_params", 4001, "invalid_params")
+            name == "prompt.submit" -> answer(req)
+            else -> return@FakeGateway false
+        }
+        true
+    }
+
+    @Test
+    fun theProfileIsNamedInEverySessionCallAndLeftOutWhenBlank() {
+        for (profile in listOf("work", "")) {
+            val expected = profile.ifEmpty { null }
+            sessions.sessionId = ""
+            val gateway = answering()
+            val runner = GatewayTurnRunner(gateway, sessions)
+            assertEquals("ok", runner.turnAs(profile, voiceTurn = true))
+            assertEquals("ok", runner.turnAs(profile, voiceTurn = false))
+            assertEquals(listOf(expected), gateway.profilesOf("session.create"))
+            assertEquals(listOf(expected), gateway.profilesOf("session.resume"))
+            assertEquals(listOf(expected, expected), gateway.profilesOf("prompt.submit"))
+            if (profile.isEmpty()) {
+                assertTrue(gateway.requests.none { it.getJSONObject("params").has("profile") })
+            }
+        }
+    }
+
+    @Test
+    fun theStopRequestNamesTheProfile() {
+        val running = """{"admission_id":"mine","status":"started","execution_generation":4}"""
+        for (profile in listOf("work", "")) {
+            for ((receipt, method) in listOf(running to "session.interrupt", queued to "prompt.cancel")) {
+                val gateway = on("prompt.submit") { result(it, receipt) }
+                val runner = GatewayTurnRunner(gateway, sessions, GatewayTimeouts(turnMs = 50L, stopMs = 50L))
+                assertTrue(runCatching { runner.turnAs(profile) }.isFailure)
+                assertEquals(listOf<Any?>(profile.ifEmpty { null }), gateway.profilesOf(method))
+            }
+        }
+    }
+
+    private val profileRefused = "This server can't switch agents — update Hermes or choose Server default"
+
+    private fun GatewayTurnRunner.failureAs(profile: String): Throwable? =
+        runCatching { turnAs(profile) }.exceptionOrNull()
+
+    @Test
+    fun aGatewayWithoutProfilesFailsTheTurnInsteadOfAskingItsOwnAgent() {
+        sessions.sessionId = ""
+        val gateway = refusing("session.create", "profile")
+        val runner = GatewayTurnRunner(gateway, sessions)
+        repeat(2) {
+            val failure = runner.failureAs("work")
+            assertTrue(failure is HermesException)
+            assertEquals(profileRefused, failure?.message)
+        }
+        assertEquals("never without the profile", listOf<Any?>("work", "work"), gateway.profilesOf("session.create"))
+        assertFalse("prompt.submit" in gateway.methods)
+        assertEquals("", sessions.sessionId)
+
+        assertEquals("the server default still works", "ok", runner.turnAs(""))
+    }
+
+    @Test
+    fun aGatewayWithoutProfilesNeverResumesTheSessionWithoutIt() {
+        val gateway = FakeGateway { method, req ->
+            (method in setOf("session.resume", "session.create") && req.getJSONObject("params").has("profile"))
+                .also { if (it) error(req, "invalid_params", 4001, "invalid_params") }
+        }
+        sessions.sessionId = "s1"
+        val runner = GatewayTurnRunner(gateway, sessions)
+        repeat(2) { assertEquals(profileRefused, runner.failureAs("work")?.message) }
+        // The first refusal forgets the saved id, so the second turn creates instead of resuming.
+        assertEquals(List<Any?>(2) { "work" }, gateway.profilesOf("session.resume"))
+        assertEquals(
+            "omit_messages was not what the gateway objected to",
+            listOf(true, false),
+            gateway.paramsOfAll("session.resume").map { it.has("omit_messages") },
+        )
+        assertEquals(listOf<Any?>("work", "work"), gateway.profilesOf("session.create"))
+        assertFalse("prompt.submit" in gateway.methods)
+        // A refused resume forgets the old id (so a created session can be saved); here the create is refused too.
+        assertEquals("the refused conversation is forgotten, not kept", "", sessions.sessionId)
+    }
+
+    @Test
+    fun aRefusedResumeForAChosenAgentLetsTheNewSessionBeSaved() {
+        sessions.sessionId = "s1"
+        val gateway = FakeGateway { method, req ->
+            when (method) {
+                "session.resume" -> error(req, "invalid_params", 4001, "invalid_params")
+                "session.create" -> result(req, """{"session_id":"s2"}""")
+                "prompt.submit" -> {
+                    result(req, queued)
+                    event("message.complete", """{"text":"ok"}""", "mine", 1, session = "s2")
+                }
+                else -> return@FakeGateway false
+            }
+            true
+        }
+        assertEquals("ok", GatewayTurnRunner(gateway, sessions).turnAs("work"))
+        assertEquals("the chosen agent was asked for the new session", listOf<Any?>("work"), gateway.profilesOf("session.create"))
+        assertEquals("s2", sessions.sessionId)
+        assertEquals(listOf("s2"), gateway.paramsOfAll("prompt.submit").map { it.getString("session_id") })
+    }
+
+    @Test
+    fun aGatewayThatOnlyLacksOmitMessagesKeepsGettingTheProfile() {
+        val gateway = refusing("session.resume", "omit_messages")
+        val runner = GatewayTurnRunner(gateway, sessions)
+        assertEquals("ok", runner.turnAs("work"))
+        assertEquals("ok", runner.turnAs("work"))
+        assertEquals(listOf<Any?>("work", "work", "work"), gateway.profilesOf("session.resume"))
+        assertEquals(
+            listOf(true, false, false),
+            gateway.paramsOfAll("session.resume").map { it.has("omit_messages") },
+        )
+        assertEquals(listOf<Any?>("work", "work"), gateway.profilesOf("prompt.submit"))
+    }
+
+    @Test
+    fun invalidParamsWithoutAChosenProfileKeepsTheGatewaysMessage() {
+        for ((method, saved) in listOf("session.create" to "", "session.resume" to "s1")) {
+            sessions.sessionId = saved
+            val gateway = on(method) { error(it, "invalid_params", 4001, "invalid_params") }
+            val failure = GatewayTurnRunner(gateway, sessions).failureAs("")
+            assertEquals(method, "invalid_params", failure?.message)
+            if (method == "session.resume") assertFalse("session.create" in gateway.methods)
+        }
+    }
+
+    @Test
+    fun aMissingProfileFailsTheTurnWithTheGatewaysMessage() {
+        sessions.sessionId = ""
+        val gateway = on("session.create") { error(it, "profile 'work' not found", 4064) }
+        val failure = runCatching { GatewayTurnRunner(gateway, sessions).turnAs("work") }.exceptionOrNull()
+        assertTrue(failure is HermesException)
+        assertEquals("profile 'work' not found", failure?.message)
+        assertEquals("not retried", 1, gateway.paramsOfAll("session.create").size)
+    }
+
+    @Test
+    fun anUnavailableProfileIsNamedInTheErrorAndNothingIsRetriedOrForgotten() {
+        for (method in listOf("session.create", "session.resume", "prompt.submit")) {
+            val saved = if (method == "session.create") "" else "s1"
+            sessions.sessionId = saved
+            val gateway = on(method) { error(it, "profile_mismatch", 4001, "profile_mismatch") }
+            val runner = GatewayTurnRunner(gateway, sessions)
+            val failure = runCatching { runner.turnAs("work") }.exceptionOrNull()
+            assertTrue(method, failure is HermesException)
+            assertEquals("Agent 'work' is not available on this server", failure?.message)
+            assertEquals("not retried", listOf<Any?>("work"), gateway.profilesOf(method))
+            assertEquals(method, saved, sessions.sessionId)
+            if (method == "session.resume") assertFalse("session.create" in gateway.methods)
+
+            // Not taken for a gateway that does not know the field.
+            runCatching { runner.turnAs("work") }
+            assertEquals(listOf<Any?>("work", "work"), gateway.profilesOf(method))
+        }
+    }
+
+    @Test
+    fun aProfileMismatchWithoutAChosenProfileKeepsTheRawMessage() {
+        sessions.sessionId = ""
+        val gateway = on("session.create") { error(it, "profile_mismatch", 4001, "profile_mismatch") }
+        val failure = runCatching { GatewayTurnRunner(gateway, sessions).turnAs("") }.exceptionOrNull()
+        assertEquals("profile_mismatch", failure?.message)
+    }
+
+    @Test
+    fun aPreparedTurnIsOnlyReusedForItsOwnProfile() {
+        for ((profile, connections) in listOf("work" to 1, "home" to 2, "" to 2)) {
+            // Without a saved session only the profile tells the two apart.
+            sessions.sessionId = ""
+            val gateway = answering()
+            val runner = GatewayTurnRunner(gateway, sessions)
+            val prepared = runner.prepareAs("work")
+            assertEquals("work", prepared.profile)
+            assertEquals("ok", runner.turnAs(profile, prepared = prepared))
+            assertEquals(profile, connections, gateway.connections)
+            assertEquals(listOf<Any?>(profile.ifEmpty { null }), gateway.profilesOf("session.create"))
+            assertFalse("the unused socket is closed", prepared.isUsable)
+        }
     }
 }

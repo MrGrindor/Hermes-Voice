@@ -7,6 +7,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The user's early Stop for one recording. Create a new one before showing "Listening…" and pass
@@ -68,6 +69,10 @@ internal fun CoroutineScope.stopOnCancel(stop: () -> Unit): Job =
 /** Lets one recording at a time hold the phone's microphone. */
 internal class MicGate(private val waitMs: Long = 1_000L) {
     private val mutex = Mutex()
+    private val waiting = AtomicInteger()
+
+    /** Whether a recording is waiting for the microphone. Background listening then lets go of it. */
+    val isWanted: Boolean get() = waiting.get() > 0
 
     /**
      * Runs [record] once the previous recording has let go of the microphone, or returns [busy]
@@ -76,7 +81,12 @@ internal class MicGate(private val waitMs: Long = 1_000L) {
     suspend fun <T> hold(busy: () -> T, record: suspend () -> T): T {
         val owner = Any()
         try {
-            withTimeoutOrNull(waitMs) { mutex.lock(owner) }
+            waiting.incrementAndGet()
+            try {
+                withTimeoutOrNull(waitMs) { mutex.lock(owner) }
+            } finally {
+                waiting.decrementAndGet()
+            }
             // Not the timeout's result: it can fire just after the lock was taken.
             return if (mutex.holdsLock(owner)) record() else busy()
         } finally {

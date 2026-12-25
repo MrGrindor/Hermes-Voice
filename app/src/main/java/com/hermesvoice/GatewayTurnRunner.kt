@@ -69,6 +69,8 @@ internal class PreparedTurn internal constructor(
     val sessionCreated: Boolean = false,
     internal val baseUrl: String? = null,
     internal val authGeneration: Long? = null,
+    /** The Hermes profile it was prepared for; "" is the server's own. */
+    val profile: String = "",
 ) {
     val isUsable: Boolean get() = connection.isUsable
 
@@ -103,23 +105,26 @@ internal class GatewayTurnRunner(
     /**
      * Opens a gateway socket, awaits `gateway.ready`, sends `client.capabilities`, and resumes any
      * saved session. Does not create a new session when none is saved (that waits until submit).
-     * Cancels the socket and rethrows on any failure.
+     * Cancels the socket and rethrows on any failure. A non-blank [profile] names the Hermes profile
+     * the turn is for.
      */
     suspend fun prepare(
         request: Request,
         baseUrl: String? = null,
         authGeneration: Long? = null,
+        profile: String = "",
     ): PreparedTurn {
         val gateway = GatewayConnection()
         try {
             gateway.open(webSockets, request)
-            val resumedId = setupConnection(gateway, TurnSession(sessions, onSaved = {}))
+            val resumedId = setupConnection(gateway, TurnSession(sessions, onSaved = {}), profile)
             return PreparedTurn(
                 connection = gateway,
                 sessionId = resumedId,
                 sessionCreated = false,
                 baseUrl = baseUrl,
                 authGeneration = authGeneration,
+                profile = profile,
             )
         } catch (e: Throwable) {
             gateway.cancel()
@@ -130,9 +135,11 @@ internal class GatewayTurnRunner(
     /**
      * [onDelta] receives the reply streamed so far, at a bounded rate; [onStatus] status hints.
      * [voiceTurn] marks a spoken prompt; [onConnected] is called once the session is ready for it.
-     * If [prepared] is usable and still matches the saved session, it is reused; otherwise it is
-     * closed and a fresh connection is opened. Ownership of [prepared] always passes to this call.
+     * If [prepared] is usable and still matches the saved session and [profile], it is reused;
+     * otherwise it is closed and a fresh connection is opened. Ownership of [prepared] always passes
+     * to this call.
      * [onSessionSaved] is called for each change this turn itself makes to the saved session id.
+     * A non-blank [profile] names the Hermes profile that answers.
      */
     suspend fun run(
         request: Request,
@@ -143,6 +150,7 @@ internal class GatewayTurnRunner(
         onConnected: () -> Unit = {},
         prepared: PreparedTurn? = null,
         onSessionSaved: () -> Unit = {},
+        profile: String = "",
     ): String = run(
         requestProvider = { request },
         promptText = promptText,
@@ -152,6 +160,7 @@ internal class GatewayTurnRunner(
         onConnected = onConnected,
         prepared = prepared,
         onSessionSaved = onSessionSaved,
+        profile = profile,
     )
 
     suspend fun run(
@@ -163,6 +172,7 @@ internal class GatewayTurnRunner(
         onConnected: () -> Unit = {},
         prepared: PreparedTurn? = null,
         onSessionSaved: () -> Unit = {},
+        profile: String = "",
     ): String {
         var adopted: PreparedTurn? = null
         try {
@@ -178,7 +188,7 @@ internal class GatewayTurnRunner(
 
                 val session = TurnSession(sessions, onSessionSaved)
                 // The session is compared again after the ping, which takes a moment.
-                val candidate = prepared?.takeIf { canReuse(it) && isAlive(it) && canReuse(it) }
+                val candidate = prepared?.takeIf { canReuse(it, profile) && isAlive(it) && canReuse(it, profile) }
                 val gateway: GatewayConnection
                 val resumedSessionId: String?
                 val reusedPrepared: Boolean
@@ -201,16 +211,17 @@ internal class GatewayTurnRunner(
                 var mayHaveRun = false
                 try {
                     val sessionId = if (reusedPrepared) {
-                        resumedSessionId ?: createSession(gateway, session)
+                        resumedSessionId ?: createSession(gateway, session, profile)
                     } else {
-                        setupConnection(gateway, session) ?: createSession(gateway, session)
+                        setupConnection(gateway, session, profile) ?: createSession(gateway, session, profile)
                     }
                     onConnected()
                     // The turn timeout starts at submit.
                     val reply = withTimeoutOrNull(timeouts.turnMs) {
                         suspend fun submit(markVoice: Boolean): JSONObject {
                             turn.submitting(sessionId)
-                            val response = gateway.request("prompt.submit", submitParams(sessionId, promptText, markVoice))
+                            val params = submitParams(sessionId, promptText, markVoice, profile)
+                            val response = gateway.request("prompt.submit", params)
                             submission = response
                             mayHaveRun = true
                             return gateway.await(response, "prompt.submit", timeouts.rpcMs)
@@ -224,7 +235,7 @@ internal class GatewayTurnRunner(
                             // Refused either way: then the field was not what the gateway objected to.
                             if (!isInvalidParams(response)) sendVoiceTurn = false
                         }
-                        acceptSubmission(turn, response)
+                        acceptSubmission(turn, response, profile)
                         turn.awaitReply()
                     } ?: throw HermesException("Hermes took too long to answer")
                     completed = true
@@ -242,7 +253,7 @@ internal class GatewayTurnRunner(
                     } else {
                         // Without this the abandoned turn keeps running (and acting) on the server.
                         withContext(NonCancellable) {
-                            submission?.let { stopTurn(gateway, turn, it) }
+                            submission?.let { stopTurn(gateway, turn, it, profile) }
                         }
                         gateway.cancel()
                     }
@@ -255,8 +266,10 @@ internal class GatewayTurnRunner(
         }
     }
 
-    private fun canReuse(prepared: PreparedTurn): Boolean =
-        prepared.isUsable && sessions.sessionId.trim() == prepared.sessionId.orEmpty()
+    private fun canReuse(prepared: PreparedTurn, profile: String): Boolean =
+        prepared.isUsable &&
+            prepared.profile == profile &&
+            sessions.sessionId.trim() == prepared.sessionId.orEmpty()
 
     /**
      * One round trip on a prepared socket: after a network change it can look open but be dead. It
@@ -271,32 +284,41 @@ internal class GatewayTurnRunner(
         false
     }
 
-    private suspend fun setupConnection(gateway: GatewayConnection, session: TurnSession): String? {
+    private suspend fun setupConnection(
+        gateway: GatewayConnection,
+        session: TurnSession,
+        profile: String,
+    ): String? {
         gateway.awaitReady(timeouts.readyMs)
         // Advertise client capabilities before session calls (FIFO over the WebSocket).
         gateway.request("client.capabilities", JSONObject().put("server_requests", true))
-        return resumeSavedSession(gateway, session)
+        return resumeSavedSession(gateway, session, profile)
     }
 
     /** Best effort: stops our submitted turn on the server unless it has already ended. */
-    private suspend fun stopTurn(gateway: GatewayConnection, turn: GatewayTurn, submission: Deferred<JSONObject>) {
+    private suspend fun stopTurn(
+        gateway: GatewayConnection,
+        turn: GatewayTurn,
+        submission: Deferred<JSONObject>,
+        profile: String,
+    ) {
         try {
             if (!turn.isFinished && !turn.isAdmitted) {
                 // Cancelled between submit and its response, which names the turn to stop.
                 val response = withTimeoutOrNull(timeouts.stopMs) { submission.await() } ?: return
-                acceptSubmission(turn, response)
+                acceptSubmission(turn, response, profile)
             }
             if (turn.isFinished) return
-            val stop = turn.stopRequest() ?: return
+            val stop = turn.stopRequest(profile) ?: return
             withTimeoutOrNull(timeouts.stopMs) { gateway.request(stop.method, stop.params).await() }
         } catch (_: Exception) {
             // The connection is gone or the prompt was refused: nothing more can be done from here.
         }
     }
 
-    private fun acceptSubmission(turn: GatewayTurn, response: JSONObject) {
+    private fun acceptSubmission(turn: GatewayTurn, response: JSONObject, profile: String) {
         if (hasRpcError(response)) {
-            throw HermesException(extractRpcError(response, "Prompt rejected"))
+            throw HermesException(extractTurnError(response, profile, "Prompt rejected"))
         }
         turn.admitted(response.optJSONObject("result") ?: JSONObject())
     }
@@ -305,13 +327,20 @@ internal class GatewayTurnRunner(
      * Resumes the saved conversation and returns its session id, which the gateway may have changed
      * (e.g. to the owner of a compressed session). Forgets it only when the gateway answers that it
      * does not know it; any other error and a lost or slow connection fail the turn and keep it.
-     * Null when there is nothing to resume, also because the conversation was cleared meanwhile.
+     * Null when there is nothing to resume, also because the conversation was cleared or changed
+     * meanwhile; what is saved then is not this turn's to touch. Also null when the gateway refuses
+     * every attempt that names [profile]: creating a session then reports that.
      */
-    private suspend fun resumeSavedSession(gateway: GatewayConnection, session: TurnSession): String? {
+    private suspend fun resumeSavedSession(
+        gateway: GatewayConnection,
+        session: TurnSession,
+        profile: String,
+    ): String? {
+        if (!session.isUnchanged) return null
         val savedSessionId = session.savedId
         if (savedSessionId.isEmpty()) return null
         suspend fun resume(omitMessages: Boolean): JSONObject {
-            val params = JSONObject().put("session_id", savedSessionId)
+            val params = JSONObject().put("session_id", savedSessionId).putProfile(profile)
             // Only the id is used; a long conversation's transcript would just slow the turn down.
             if (omitMessages) params.put("omit_messages", true)
             return gateway.call("session.resume", params, timeouts.rpcMs)
@@ -323,16 +352,22 @@ internal class GatewayTurnRunner(
             response = resume(omitMessages = false)
             if (!isInvalidParams(response)) sendOmitMessages = false
         }
+        // Never resumed without the profile: that would silently ask another agent.
+        if (profile.isNotBlank() && isInvalidParams(response)) {
+            // Forgotten, so the session created for this turn can be saved instead of being refused.
+            if (session.isUnchanged) session.replace(savedSessionId, "")
+            return null
+        }
         if (hasRpcError(response) && !isSessionNotFound(response)) {
-            throw HermesException(extractRpcError(response, "Failed to resume session"))
+            throw HermesException(extractTurnError(response, profile, "Failed to resume session"))
         }
         val resumedId = response.optJSONObject("result")?.optNonNullString("session_id").orEmpty()
         if (resumedId.isEmpty()) {
-            session.replace(savedSessionId, "")
+            if (session.isUnchanged) session.replace(savedSessionId, "")
             return null
         }
         val stillCurrent = if (resumedId != savedSessionId) {
-            session.replace(savedSessionId, resumedId)
+            session.isUnchanged && session.replace(savedSessionId, resumedId)
         } else {
             session.isUnchanged && session.savedId == savedSessionId
         }
@@ -340,7 +375,7 @@ internal class GatewayTurnRunner(
     }
 
     /** The new session is used for this turn either way, but only saved if the user did not start over. */
-    private suspend fun createSession(gateway: GatewayConnection, session: TurnSession): String {
+    private suspend fun createSession(gateway: GatewayConnection, session: TurnSession, profile: String): String {
         val params = JSONObject()
             .put("source", "tui")
             .put("request_id", uuid4Hex())
@@ -350,9 +385,14 @@ internal class GatewayTurnRunner(
                     .put("name", CLIENT_NAME)
                     .put("version", CLIENT_PROTOCOL_VERSION)
             )
+            .putProfile(profile)
         val response = gateway.call("session.create", params, timeouts.rpcMs)
+        if (profile.isNotBlank() && isInvalidParams(response)) {
+            // Not retried without the profile: the prompt would silently go to another agent.
+            throw HermesException(HermesClient.SWITCH_AGENTS_MESSAGE)
+        }
         if (hasRpcError(response)) {
-            throw HermesException(extractRpcError(response, "Failed to create session"))
+            throw HermesException(extractTurnError(response, profile, "Failed to create session"))
         }
         val sessionId = response.optJSONObject("result")?.optNonNullString("session_id").orEmpty()
         if (sessionId.isEmpty()) {
@@ -365,11 +405,17 @@ internal class GatewayTurnRunner(
         return sessionId
     }
 
-    private fun submitParams(sessionId: String, promptText: String, voiceTurn: Boolean): JSONObject {
+    private fun submitParams(
+        sessionId: String,
+        promptText: String,
+        voiceTurn: Boolean,
+        profile: String,
+    ): JSONObject {
         val params = JSONObject()
             .put("session_id", sessionId)
             .put("text", promptText)
             .put("submission_id", uuid4Hex())
+            .putProfile(profile)
         if (voiceTurn) params.put("voice_turn", true)
         return params
     }

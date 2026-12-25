@@ -9,6 +9,9 @@
     <string name="open_app_settings">App settings</string>
     <string name="retry">Retry</string>
 
+    <string name="screen_service_label">Hermes Voice screen access</string>
+    <string name="screen_accessibility_description">Lets Hermes Voice read the text on the screen you were just looking at when you ask Hermes about it. Only used while Screen context is on; text stays on your gateway.</string>
+
     <string name="car_app_label">Hermes</string>
     <string name="car_title">Hermes</string>
     <string name="car_talk">Talk</string>

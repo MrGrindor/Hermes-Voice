@@ -32,6 +32,7 @@ import com.hermesvoice.TurnPreparation
 import com.hermesvoice.TurnTiming
 import com.hermesvoice.VoiceRecorder
 import com.hermesvoice.WavEncoder
+import com.hermesvoice.describeForLog
 import com.hermesvoice.rethrowIfCancelled
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -272,7 +273,7 @@ class CarVoiceController(context: CarContext) {
                 updateState {
                     it.copy(
                         phase = CarPhase.ERROR,
-                        note = e.message ?: "Request failed",
+                        note = carErrorNote(e),
                     )
                 }
             } finally {

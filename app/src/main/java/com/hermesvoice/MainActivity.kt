@@ -103,6 +103,10 @@ class MainActivity : ComponentActivity() {
     private val viewModel: VoiceViewModel by viewModels()
     private val launchedFromAssistState = mutableStateOf(false)
     private val assistTriggerSeq = mutableIntStateOf(0)
+    private val wakeTriggerSeq = mutableIntStateOf(0)
+
+    /** Opened by the wake word. Saved, because the nonce that proved it cannot be checked again. */
+    private var launchedByWakeWord = false
     private val prefillPromptState = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -112,7 +116,9 @@ class MainActivity : ComponentActivity() {
             updateAssistState(intent)
         } else {
             // Recreated (e.g. rotation): remember the assist launch but never re-trigger listening.
-            launchedFromAssistState.value = intent.isAssistAction() && intent.prefillPrompt() == null
+            launchedByWakeWord = savedInstanceState.getBoolean(STATE_LAUNCHED_BY_WAKE_WORD)
+            launchedFromAssistState.value =
+                (intent.isAssistAction() || launchedByWakeWord) && intent.prefillPrompt() == null
         }
 
         setContent {
@@ -128,6 +134,16 @@ class MainActivity : ComponentActivity() {
         updateAssistState(intent)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_LAUNCHED_BY_WAKE_WORD, launchedByWakeWord)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.onCardShown()
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.refreshConfiguration()
@@ -135,9 +151,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (viewModel.uiState.value.phase == VoicePhase.Listening) {
-            viewModel.cancelActiveWork()
-        }
+        viewModel.onCardHidden()
     }
 
     @Composable
@@ -145,6 +159,7 @@ class MainActivity : ComponentActivity() {
         val state by viewModel.uiState.collectAsStateWithLifecycle()
         val launchedFromAssist by launchedFromAssistState
         val triggerSeq by assistTriggerSeq
+        val wakeSeq by wakeTriggerSeq
         val prefillPrompt by prefillPromptState
 
         // Any user interaction cancels the post-reply auto-dismiss of an assist launch.
@@ -174,23 +189,30 @@ class MainActivity : ComponentActivity() {
             return launchedFromAssist && settings.isConfigured && settings.autoListen
         }
 
+        fun listenOrAskPermission() {
+            if (hasMicPermission()) {
+                viewModel.startListening()
+            } else {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+
         // Auto-start listening only for fresh ACTION_ASSIST launches or onNewIntent, and only
         // when the user enabled "Listen automatically". A prefilled prompt never gets here.
         LaunchedEffect(triggerSeq) {
             if (triggerSeq == 0) return@LaunchedEffect
-            if (shouldAutoListen()) {
-                if (hasMicPermission()) {
-                    viewModel.startListening()
-                } else {
-                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            }
+            if (shouldAutoListen()) listenOrAskPermission()
+        }
+
+        // The user said the wake word (proved by the nonce), so this does not depend on that setting.
+        LaunchedEffect(wakeSeq) {
+            if (wakeSeq > 0) listenOrAskPermission()
         }
 
         // Don't stack the notification dialog on top of the RECORD_AUDIO request above.
         RequestNotificationPermissionOnce(
             settingsStore = viewModel.settingsStore,
-            skip = { triggerSeq > 0 && shouldAutoListen() && !hasMicPermission() },
+            skip = { (wakeSeq > 0 || triggerSeq > 0 && shouldAutoListen()) && !hasMicPermission() },
         )
 
         // Reset auto-dismiss cancellation whenever a new successful exchange completes.
@@ -245,6 +267,14 @@ class MainActivity : ComponentActivity() {
                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             },
+            onSongClick = userAction {
+                if (hasMicPermission()) {
+                    viewModel.onMicPermissionGranted()
+                    viewModel.identifySongNow()
+                } else {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            },
             onSendText = { text ->
                 autoDismissCancelled = true
                 viewModel.submitText(text)
@@ -256,14 +286,22 @@ class MainActivity : ComponentActivity() {
     /**
      * A non-blank [EXTRA_PROMPT] only prefills the text field (the user must tap Send) and
      * suppresses assist auto-listen; a plain ACTION_ASSIST bumps the auto-listen trigger.
+     *
+     * [ACTION_WAKE] is an assist launch that always listens, but only with the unused nonce of
+     * [WakeDispatch]: this activity is exported, and without it any app could turn the microphone
+     * on. Otherwise it is a plain launch.
      */
     private fun updateAssistState(intent: Intent?) {
         val prompt = intent.prefillPrompt()
         val isAssist = intent.isAssistAction()
-        launchedFromAssistState.value = isAssist && prompt == null
+        launchedByWakeWord = prompt == null && intent?.action == ACTION_WAKE &&
+            WakeDispatch.consume(intent.getLongExtra(EXTRA_WAKE_NONCE, 0L))
+        launchedFromAssistState.value = (isAssist || launchedByWakeWord) && prompt == null
         if (launchedFromAssistState.value) viewModel.onAssistLaunch()
         if (prompt != null) {
             prefillPromptState.value = prompt
+        } else if (launchedByWakeWord) {
+            wakeTriggerSeq.intValue += 1
         } else if (isAssist) {
             assistTriggerSeq.intValue += 1
         }
@@ -278,6 +316,11 @@ class MainActivity : ComponentActivity() {
         /** Optional text prefilled into the prompt input on launch (never auto-submitted). */
         const val EXTRA_PROMPT = "prompt"
 
+        /** Sent by [WakeWordService] only; see [updateAssistState]. */
+        const val ACTION_WAKE = "com.hermesvoice.action.WAKE"
+        const val EXTRA_WAKE_NONCE = "wake_nonce"
+
+        private const val STATE_LAUNCHED_BY_WAKE_WORD = "launched_by_wake_word"
         private const val AUTO_DISMISS_DELAY_MS = 6_000L
     }
 }
@@ -295,6 +338,7 @@ private fun AssistantOverlay(
     onOpenSettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onMicClick: () -> Unit,
+    onSongClick: () -> Unit,
     onSendText: (String) -> Unit,
     onRetry: () -> Unit,
 ) {
@@ -389,7 +433,11 @@ private fun AssistantOverlay(
                     )
                 }
                 InputRow(
-                    isListening = state.phase == VoicePhase.Listening,
+                    isListening = state.phase == VoicePhase.Listening ||
+                        state.phase == VoicePhase.SongListening,
+                    isSongListening = state.phase == VoicePhase.SongListening,
+                    songBusy = state.phase == VoicePhase.SongListening ||
+                        state.phase == VoicePhase.Identifying,
                     inputText = inputText,
                     onInputChange = {
                         onUserInteraction()
@@ -397,6 +445,7 @@ private fun AssistantOverlay(
                     },
                     onFocusChange = { inputFocused = it },
                     onMicClick = onMicClick,
+                    onSongClick = onSongClick,
                     onSend = { text ->
                         inputText = ""
                         onSendText(text)
@@ -469,11 +518,11 @@ private fun NotConfiguredContent(onOpenSettings: () -> Unit) {
     }
 }
 
-/** Mic level bar while listening; indeterminate bar while transcribing or thinking. */
+/** Mic level bar while listening (voice or song); indeterminate bar while transcribing, thinking or identifying. */
 @Composable
 private fun PhaseProgress(phase: VoicePhase, micLevel: StateFlow<Float>) {
     when (phase) {
-        VoicePhase.Listening -> {
+        VoicePhase.Listening, VoicePhase.SongListening -> {
             // Read only inside the progress lambda: a new level redraws the bar, nothing else.
             val level by micLevel.collectAsStateWithLifecycle()
             LinearProgressIndicator(
@@ -485,7 +534,7 @@ private fun PhaseProgress(phase: VoicePhase, micLevel: StateFlow<Float>) {
             )
             Spacer(modifier = Modifier.height(12.dp))
         }
-        VoicePhase.Transcribing, VoicePhase.Thinking -> {
+        VoicePhase.Transcribing, VoicePhase.Thinking, VoicePhase.Identifying -> {
             LinearProgressIndicator(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -581,14 +630,17 @@ private fun InlineMessage(text: String, actionLabel: String?, onAction: () -> Un
     Spacer(modifier = Modifier.height(12.dp))
 }
 
-/** Round mic button + single-line text input with a send button. */
+/** Round mic button, song-identify button + single-line text input with a send button. */
 @Composable
 private fun InputRow(
     isListening: Boolean,
+    isSongListening: Boolean,
+    songBusy: Boolean,
     inputText: String,
     onInputChange: (String) -> Unit,
     onFocusChange: (Boolean) -> Unit,
     onMicClick: () -> Unit,
+    onSongClick: () -> Unit,
     onSend: (String) -> Unit,
 ) {
     val focusManager = LocalFocusManager.current
@@ -626,7 +678,23 @@ private fun InputRow(
         ) {
             Icon(
                 painter = painterResource(if (isListening) R.drawable.ic_car_stop else R.drawable.ic_car_mic),
-                contentDescription = if (isListening) "Stop listening" else "Start listening",
+                contentDescription = when {
+                    isSongListening -> "Stop"
+                    isListening -> "Stop listening"
+                    else -> "Start listening"
+                },
+            )
+        }
+
+        Spacer(modifier = Modifier.width(8.dp))
+
+        IconButton(
+            onClick = onSongClick,
+            enabled = !songBusy,
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_song_id),
+                contentDescription = "Identify song",
             )
         }
 

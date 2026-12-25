@@ -62,7 +62,7 @@ object Reminders {
                 scheduleAlarm(appContext, entry.id, alarmAt)
             }
         } catch (e: Exception) {
-            Log.w(LOG_TAG, "re-arming reminders failed: ${e.message}")
+            Log.w(LOG_TAG, "re-arming reminders failed: ${describeForLog(e)}")
         }
     }
 
@@ -108,7 +108,7 @@ object Reminders {
             alarmManager.setExactOrInexact(triggerAt, reminderPendingIntent(context, id))
             true
         } catch (e: RuntimeException) {
-            Log.w(LOG_TAG, "arming a reminder failed: ${e.message}")
+            Log.w(LOG_TAG, "arming a reminder failed: ${describeForLog(e)}")
             false
         }
     }

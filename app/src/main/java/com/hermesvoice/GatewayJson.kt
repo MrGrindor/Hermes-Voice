@@ -9,6 +9,14 @@ internal fun JSONObject.optNonNullString(key: String): String = optRawString(key
 internal fun JSONObject.optRawString(key: String): String =
     if (!has(key) || isNull(key)) "" else optString(key, "")
 
+/** The key's value only when it is a JSON string; never an array/object dump. Capped. */
+internal fun JSONObject.optStringValue(key: String, maxLength: Int = 200): String =
+    (opt(key) as? String)?.trim()?.take(maxLength).orEmpty()
+
+/** Names the Hermes profile a request is for; a blank one is left out, which means the server's own. */
+internal fun JSONObject.putProfile(profile: String): JSONObject =
+    if (profile.isBlank()) this else put("profile", profile)
+
 internal fun parseJsonOrNull(text: String): JSONObject? {
     if (text.isBlank()) return null
     return try {
@@ -25,7 +33,7 @@ internal fun hasRpcError(frame: JSONObject): Boolean =
 
 internal fun extractRpcError(frame: JSONObject, fallback: String): String {
     val error = frame.optJSONObject("error") ?: return fallback
-    val message = error.optNonNullString("message")
+    val message = error.optStringValue("message")
     val code = error.optInt("code", 0)
     return when {
         message.isNotEmpty() -> message
@@ -34,12 +42,26 @@ internal fun extractRpcError(frame: JSONObject, fallback: String): String {
     }
 }
 
+/** [extractRpcError] for a request made for [profile], with a readable message when that is not available. */
+internal fun extractTurnError(frame: JSONObject, profile: String, fallback: String): String =
+    if (profile.isNotBlank() && isProfileMismatch(frame)) {
+        "Agent '$profile' is not available on this server"
+    } else {
+        extractRpcError(frame, fallback)
+    }
+
 /** Whether the gateway refused a request's parameters, as an older one does for a field it does not know. */
-internal fun isInvalidParams(frame: JSONObject): Boolean {
+internal fun isInvalidParams(frame: JSONObject): Boolean = isRefusal(frame, "invalid_params")
+
+/** Whether the gateway does not serve the Hermes profile that the request named (e.g. a deleted one). */
+internal fun isProfileMismatch(frame: JSONObject): Boolean = isRefusal(frame, "profile_mismatch")
+
+/** Whether the canonical gateway refused a request (code 4001) for [expected]. */
+private fun isRefusal(frame: JSONObject, expected: String): Boolean {
     val error = frame.optJSONObject("error") ?: return false
     if (error.optInt("code", 0) != 4001) return false
     val reason = error.optJSONObject("data")?.optNonNullString("reason").orEmpty()
-    return reason.ifEmpty { error.optNonNullString("message") } == "invalid_params"
+    return reason.ifEmpty { error.optNonNullString("message") } == expected
 }
 
 /**

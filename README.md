@@ -10,6 +10,16 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
 
 ## What it does
 
+**New in 0.5.9**: **Song identification** — "what song is this?" by sound (the music-note button next to the mic, or
+just say it: the app records a 12 s clip and the gateway's `songid` plugin identifies it with Shazam on the host,
+then shows and speaks title and artist) or by lyrics ("what song has the lyrics …": the agent's `identify_song` tool
+searches Genius/Deezer). Needs the `songid` Hermes plugin enabled on the gateway — see **Host setup (songid)**;
+details in `docs/SPEC-song-id.md`. Also in 0.5.8: **conversation mode** (the phone listens again by itself after a
+spoken reply; end it with "stop", "goodbye" and friends, or Stop — **Settings → Conversation mode**), **interrupt by
+talking** (voice barge-in), the **"Hey Hermes" wake word** (on-device enrollment plus background listening —
+**Settings → Wake word**), and **screen context** (opt-in Accessibility text snapshot of the last screen attached to
+each request — **Settings → Screen context**; details in `docs/SPEC-gemini-voice-1.md` … `-4.md`).
+
 - **Assistant role**: implements `android.intent.action.ASSIST`; selectable in
   **Settings → Apps → Default apps → Digital assistant app** (GrapheneOS/AOSP).
 - **Voice in**: records with `AudioRecord`, energy-based end-pointing (auto-stop on silence), uploads WAV to the
@@ -26,8 +36,36 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
     ends without any audio. Typed turns and the car always use it.
   - Tapping the mic while Hermes speaks stops the speech and starts listening. If the stream breaks off after part of
     the reply was heard, the card says "Speech was interrupted" and does not start over; the text stays.
+- **Interrupt by talking**: while the reply to a spoken turn is read aloud on the phone, just start talking. The speech
+  stops, what you say is recorded from its first word and answered as the next spoken turn. This needs the microphone
+  permission and keeps the microphone open while Hermes speaks (Android shows its microphone indicator). It needs the
+  phone's echo canceller; if that is unavailable, barge-in stays off. How well echo cancellation works differs per
+  device. Typed turns and the car do not use it.
+- **Conversation mode** (off by default; **Settings → Conversation mode**): after the reply to a spoken turn the phone
+  listens again by itself, so you can keep talking without tapping the mic. To end it, say just "stop", "stop
+  listening", "end (the) conversation", "that's all", "that's it", "goodbye" / "good bye", "bye" or "never mind", tap
+  Stop, or say nothing. Typed turns and the car do not use it.
+- **Wake word** (off by default; **Settings → Wake word**): say "Hey Hermes" and the assistant opens and listens. You
+  first record it three times in Settings (**Train wake word**). While it is on, a microphone foreground service listens
+  in the background, with a notification and Android's microphone indicator. Your voice is compared on the phone with
+  those three samples (DTW over MFCC features): no cloud STT, no Google services. It listens only while no Hermes Voice
+  screen is showing. With "Display over other apps" allowed (**Settings → Timers in Clock app**) the assistant opens by
+  itself, otherwise you get a notification to tap. Turn it on again after a reboot or an update.
+- **Screen context** (off by default; **Settings → Screen context**): needs **screen access** enabled for Hermes Voice in
+  Android's **Settings → Accessibility**. Hermes then gets the **text of the last screen you were on** (not its own UI)
+  with each request, so you can ask "what's on my screen?", "read this" or "summarise this page". No screenshots or
+  images, ever; the text goes only from the app to your gateway; password fields are skipped; the snapshot is used only
+  within 2 minutes of capture and is dropped when the service disconnects or the setting is turned off; Hermes Voice's
+  own UI, the system UI and keyboards are never read.
 - **Phone actions**: Hermes emits a fenced ```` ```hermes-device ```` JSON block; the app parses and executes it
   natively. A prompt hint in every turn tells the agent which actions exist and to keep replies short.
+- **Song identification** ("what song is this?"): the song button (music-note icon next to the mic) or saying
+  "what song is this?" records a 12 s clip of the music playing around the phone and sends it as a 16 kHz mono WAV to
+  the gateway's `songid` Hermes plugin, which identifies it with Shazam **on the host**; the card shows
+  "Title — Artist" (plus album/year when known) and speaks it. Asking which song has certain lyrics goes through the
+  agent's `identify_song` tool instead (Genius/Deezer lyric search on the host). The clip goes only to your own
+  gateway (which queries Shazam); no new app permissions and no API keys in the app. Needs the `songid` plugin
+  enabled on the gateway — see *Host setup (songid)* below.
 
 | Action | Example utterance | What happens |
 |---|---|---|
@@ -100,13 +138,28 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
     LAN IPs (and `localhost`), and your sign-in token travels unencrypted — Settings warns about this.
 - Android 9+ (GrapheneOS on a Pixel is the target).
 
+## Host setup (songid)
+
+Song identification needs the `songid` Hermes plugin on the gateway host:
+
+1. On the host, run `host/songid/install.sh` from this repo. It installs `/opt/data/tools/songid` (its own venv with
+   `shazamio==0.9.0` plus the `songid.py` helper) and copies the plugin to `/opt/data/plugins/songid`. Idempotent;
+   it does not touch Hermes itself or any running service.
+2. Add `- songid` to `plugins.enabled` in the gateway's `config.yaml` (default profile).
+3. That's it: the running Webapp listener hot-mounts `POST /api/plugins/songid/identify` (and `GET …/health`) on the
+   first request — check the webapp log for `Mounted plugin API routes: /api/plugins/songid/`; restart the gateway
+   if it still 404s.
+
+Without the plugin the app says "Song recognition isn't set up on this server". Details in `docs/SPEC-song-id.md` and
+`docs/SPEC.md` §1e.
+
 ## Install on GrapheneOS
 
-1. Build or take the signed APK: `dist/hermes-voice-0.5.6.apk` (named `dist/hermes-voice-<version>.apk`; or run
+1. Build or take the signed APK: `dist/hermes-voice-0.5.9.apk` (named `dist/hermes-voice-<version>.apk`; or run
    `./gradlew :app:assembleRelease`).
 2. Install it — either
    ```bash
-   adb install -r dist/hermes-voice-0.5.6.apk
+   adb install -r dist/hermes-voice-0.5.9.apk
    ```
    or copy the APK to the phone and open it (GrapheneOS lets you install sideloaded APKs from Files).
 3. Make it the default assistant: **Settings → Apps → Default apps → Digital assistant app → Hermes Voice**.
@@ -140,8 +193,12 @@ gesture, but not while the text field has the focus or holds a draft.
 Examples: *"Set a timer for 10 minutes"*, *"Set an alarm for 6:45 am"*, *"Remind me in an hour to call the
 dentist"*, *"Open Spotify"*, *"Search for a recipe for lentil soup"*, *"Turn off the flashlight"*.
 
-In Settings, "Speak replies" and "Listen automatically" are saved as soon as you switch them. Changing the server URL
+In Settings, "Speak replies", "Listen automatically" and "Conversation mode" are saved as soon as you switch them. Changing the server URL
 signs you out, so the app asks first.
+
+**Agent** chooses which Hermes profile answers (e.g. `default` or `work`), from the list your gateway reports; **Server
+default** leaves it to the gateway. It applies to the phone and the car. Switching agents starts a new conversation; the
+old one stays on the server.
 
 ### Response time
 
@@ -236,6 +293,9 @@ to Hermes from the car screen.
 - **Listen automatically defaults OFF**: because `ACTION_ASSIST` is exported so the system can launch it, any
   app on the phone could start the activity explicitly. "Listen automatically" is off by default for this
   reason; enable it in Settings if you want hands-free listening.
+- **Wake word**: the background service compares audio in memory and never stores, uploads or logs it; only the features of
+  the three training samples are kept, in an app-private file. Opening the assistant with the microphone on takes a
+  one-time random number that only the app itself knows, so another app sending the same intent just opens the card.
 - **Transport security**: use `https://` (Tailscale Serve / Cloudflare Tunnel). Plain `http://` is accepted
   only for literal private LAN IP addresses (and `localhost`) — public hosts and hostnames such as `.ts.net`
   or `.local` require `https://`. URLs with a user name or password, `?`, `#` or an IP address with leading zeros are
@@ -289,17 +349,22 @@ export PATH="$JAVA_HOME/bin:$PATH"
   `docs/SPEC-latency-1.md` … `-4.md` — the latency work. `docs/SPEC-audit-A.md` / `-B.md` — the fixes from the
   0.5.5 audit.
 - Source layout (`app/src/main/java/com/hermesvoice/`):
-  - UI and state: `MainActivity` (assist overlay UI), `VoiceViewModel` (state machine), `SettingsActivity`,
+  - UI and state: `MainActivity` (assist overlay UI), `VoiceViewModel` (state machine), `ConversationLoop`
+    (Conversation mode rules), `SettingsActivity`,
     `SettingsStore`, `AppSupport` (shared helpers), `HermesVoiceApp` (in `ActivityLaunch.kt`).
   - Sign-in and HTTP: `NativeAuth` (PKCE + loopback OAuth callback server), `NativeAuthFlow` (application-scoped OAuth
     state machine), `AuthCallbackService` (`dataSync` foreground service keeping the process awake during browser
     sign-in), `AuthSession` (token refresh), `HermesHttp` (shared OkHttp clients), `CancellableCalls`, `HermesClient`
-    (sign-in, audio HTTP, turn preparation).
+    (sign-in, audio HTTP, agent list, turn preparation), `AgentProfile` (the agents to choose from).
   - Agent turn: `GatewayTurnRunner` / `GatewayTurn` (one agent turn over the WebSocket JSON-RPC), `GatewayJson`,
     `StreamedText`, `TurnGuard` (drops replies of a signed-out or cleared conversation), `TurnTiming` (timing log),
     `Prompts`.
-  - Audio in: `VoiceRecorder`, `RecordingControl`, `FocusHold`, `VoiceEndpointer`, `AdaptiveSpeechLevel`,
+  - Audio in: `VoiceRecorder`, `BargeInRecorder` / `BargeInCapture` / `BargeInDetector` (interrupting a reply by
+    talking), `RecordingControl`, `FocusHold`, `VoiceEndpointer`, `AdaptiveSpeechLevel`,
     `PcmFrameAssembler`, `PcmTrim` (cuts off silence), `WavEncoder`, `CarMicService`.
+  - Wake word: `WakeWordService` (background listening), `WakeWordCapture`, `WakeWordFeatures` (MFCC), `WakeWordMatcher`
+    (DTW and its threshold), `WakeWordStore` (training samples), `WakeWordTraining` (the dialog), `WakeDispatch` (one-time
+    wake token).
   - Speech out: `SpeakStream` (streaming TTS), `SpeakableText` (what may be spoken), `SpeechFiles` (fetched clips).
   - Phone actions: `HermesDeviceBlocks` (fence rules shared by parser, speech and display), `DeviceActionParser`,
     `DeviceActions`, `ActivityLaunch` (launch or tap-to-run notification), `ClockAlarms` (+ `ClockReceiver`) and
@@ -310,10 +375,12 @@ export PATH="$JAVA_HOME/bin:$PATH"
   - sign-in: PKCE, authorize URLs, loopback callback parsing and server (state validation, excess connections), token
     refresh races, session and auth generations, URL normalisation/cleartext policy;
   - turns: gateway protocol incl. prepared connections and ping (`GatewayTurnRunnerTest`, `GatewayTurnTest`), response
-    size limit (`CancellableCallsTest`), `StreamedTextTest`, `TurnGuardTest`, `TurnTimingTest`, prompt contents;
+    size limit (`CancellableCallsTest`), choosing the agent (`AgentProfileTest`), `StreamedTextTest`, `TurnGuardTest`, `TurnTimingTest`, prompt contents;
   - speech: `SpeakStreamTest`, `SpeakableTextTest`, `SpeechFilesTest`;
-  - audio: WAV header, VAD end-pointing and adaptive level, PCM frame assembly, `PcmTrimTest`, recording
-    stop/hand-over, audio focus bookkeeping;
+  - audio: WAV header, VAD end-pointing and adaptive level, PCM frame assembly, `PcmTrimTest`, voice barge-in
+    (`BargeInDetectorTest`, `BargeInCaptureTest`), recording stop/hand-over, audio focus bookkeeping;
+  - wake word: `WakeWordFeaturesTest`, `WakeWordMatcherTest`, `WakeWordCaptureTest`, `WakeWordStoreTest`, `WakeDispatchTest`
+    (synthetic signals, no real voices);
   - actions: parser incl. the fence rules (`DeviceActionParserTest`), guards, execution order (`DeviceActionsRunTest`),
     launch rules (`ActivityLaunchTest`), reminder and timer/alarm stores, alarm and reminder times;
   - car: `CarTextsTest`, `CarMicDiagnosticsTest`, `CarMicRetryTest`.
@@ -328,7 +395,11 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 ## Limitations / ideas
 
-- No wake word and no on-device STT: the gateway must be reachable for each turn (reminder *delivery* is
+- The wake word only knows the voice and pronunciation it was trained with, and needs the background microphone, which
+  costs battery. It is off after a reboot, an app update or Stop until you switch it on again.
+- No camera input. Screen context (above) is text-only: it reads the accessibility tree, not pixels, so sparse trees
+  (some WebView/Compose apps) mean less text.
+- No on-device STT: the gateway must be reachable for each turn (reminder *delivery* is
   local and works offline once set).
 - Device actions depend on the agent emitting the `hermes-device` block; occasionally a model may phrase a
   confirmation without emitting it (the reply still appears). See the `voice.concise_responses` setting under

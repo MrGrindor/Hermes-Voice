@@ -26,13 +26,14 @@ object ServerUrl {
         }
         val rest = trimmed.substring(scheme.length + 3).trimEnd('/')
         if (rest.isEmpty() || rest.any { it.isWhitespace() }) {
-            throw IllegalArgumentException("Invalid server URL: $raw")
+            throw IllegalArgumentException("Invalid server URL")
         }
         val normalized = "$scheme://$rest"
         val uri = try {
             URI(normalized)
-        } catch (e: Exception) {
-            throw IllegalArgumentException("Invalid server URL: $raw", e)
+        } catch (_: Exception) {
+            // Without the cause: its message repeats the URL, which may contain a password.
+            throw IllegalArgumentException("Invalid server URL")
         }
         if (uri.host.isNullOrBlank()) {
             throw IllegalArgumentException("Server URL must include a valid host")
@@ -207,6 +208,13 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
     // User preferences. "Listen automatically" must default to off.
     var speakReplies: Boolean by booleanPref(KEY_SPEAK_REPLIES, true)
     var autoListen: Boolean by booleanPref(KEY_AUTO_LISTEN, false)
+    var continuousConversation: Boolean by booleanPref(KEY_CONTINUOUS_CONVERSATION, false)
+
+    /** Screen context: attach the text of the last other-app screen to each request (§1d). */
+    var screenContext: Boolean by booleanPref(KEY_SCREEN_CONTEXT, false)
+
+    /** The user wants the wake word; whether it is listening is [WakeWordService.activeState]. */
+    var wakeWordEnabled: Boolean by booleanPref(KEY_WAKE_WORD_ENABLED, false)
 
     // App state.
     override var sessionId: String
@@ -214,6 +222,22 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
         set(value) {
             synchronized(authLock) {
                 prefs.edit().putString(KEY_SESSION_ID, value).apply()
+            }
+        }
+
+    /** The Hermes profile that answers the turns; "" leaves the choice to the server. */
+    var agentProfile: String
+        get() = synchronized(authLock) { prefs.getString(KEY_AGENT_PROFILE, "") ?: "" }
+        set(value) {
+            val profile = value.trim()
+            synchronized(authLock) {
+                if (profile == agentProfile) return
+                // A conversation belongs to the agent that ran it, so this also does [clearSession].
+                sessionGenerationCounter++
+                prefs.edit()
+                    .putString(KEY_AGENT_PROFILE, profile)
+                    .putString(KEY_SESSION_ID, "")
+                    .apply()
             }
         }
     var remindersJson: String by stringPref(KEY_REMINDERS, "[]")
@@ -301,12 +325,16 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
     /** Whether [changeServer] with [url] would end a sign-in. */
     fun changingServerSignsOut(url: String): Boolean = hasAuth && auth().baseUrl != cleanServerUrl(url)
 
-    /** Stores the server URL; a different server also signs out (tokens belong to the old one). */
+    /**
+     * Stores the server URL; a different server also signs out (tokens belong to the old one) and
+     * forgets the chosen agent (so do profile names).
+     */
     fun changeServer(url: String) {
         val cleaned = cleanServerUrl(url)
         editAuthIf({ it.baseUrl != cleaned }) {
             removeAuth()
             putString(KEY_BASE_URL, cleaned)
+            remove(KEY_AGENT_PROFILE)
             authGenerationCounter++
         }
     }
@@ -383,7 +411,11 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
         const val KEY_ACCOUNT_LABEL = "account_label"
         const val KEY_SPEAK_REPLIES = "speak_replies"
         const val KEY_AUTO_LISTEN = "auto_listen"
+        const val KEY_CONTINUOUS_CONVERSATION = "continuous_conversation"
+        const val KEY_SCREEN_CONTEXT = "screen_context"
+        const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
         const val KEY_SESSION_ID = "session_id"
+        const val KEY_AGENT_PROFILE = "agent_profile"
         const val KEY_REMINDERS = "reminders"
         const val KEY_CLOCK = "clock_alarms"
         private const val KEY_ASKED_NOTIFICATIONS = "asked_notifications"

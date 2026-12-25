@@ -1,0 +1,9 @@
+{
+  "name": "songid",
+  "label": "Song ID",
+  "description": "Identify a song from a clip or lyrics",
+  "version": "0.1.0",
+  "icon": "MusicNote",
+  "tab": {"hidden": true},
+  "api": "plugin_api.py"
+}

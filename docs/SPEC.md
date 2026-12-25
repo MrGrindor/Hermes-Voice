@@ -1,6 +1,6 @@
 # Hermes Voice — implementation spec (v1)
 
-> **Status (0.5.6):** This started as the v1 build brief and is kept in step with the app. The app has **no
+> **Status (0.5.9):** This started as the v1 build brief and is kept in step with the app. The app has **no
 > username/password or cookie login any more**: it signs in with native OAuth in the browser (PKCE + loopback callback +
 > bearer tokens), see [`docs/SPEC-oauth.md`](SPEC-oauth.md). The parts below marked *historical* (the login fields of §1,
 > three keys of §2, §3.1) describe v0.1 only and must not be implemented. §0 and §12 were instructions for the first build.
@@ -69,7 +69,8 @@ The wire protocol below was verified live against a real Hermes gateway (`Hermes
      starts with the audio, not before. When everything received has been played but the turn goes on (e.g. a tool
      runs), the phase returns to `Thinking` ("Working…") until more audio comes. When playback finishes → back to
      `Idle` showing the reply; "Speech was interrupted" if it broke off part-way.
-   - Tapping the mic while speaking (or thinking) cancels that turn and starts listening.
+   - Tapping the mic while speaking (or thinking) cancels that turn and starts listening. Talking over the reply to a
+     spoken turn does the same (§1b).
    - Listening prepares the OAuth token and gateway connection early (failures fall back to connecting at
      submit, §4 step 9), and after a reply arrives speech and device actions overlap.
    - If the activity was opened by `ACTION_ASSIST` (not the launcher), auto-finish **6 s after** returning to
@@ -87,12 +88,212 @@ needed — the main activity opens the card when launched normally):
 - Connection: **Connect** / **Reconnect** (browser sign-in, `SPEC-oauth.md`), **Disconnect**, **Cancel sign-in**, and
   **Test connection**, which fetches `/api/audio/voice-config` and shows "Connected as …" or the error text.
 - Switches, saved as soon as they change: **Speak replies** (default ON), **Listen automatically** (default **OFF**,
-  see `SPEC-security.md` S2). **Car mic** starts or stops `CarMicService` (`SPEC-car.md`).
+  see `SPEC-security.md` S2), **Conversation mode** (default **OFF**, §1a). **Car mic** starts or stops `CarMicService` (`SPEC-car.md`),
+  **Wake word** (default **OFF**) `WakeWordService`, with **Train wake word** below it (§1c).
+- **Agent**: which Hermes profile answers, picked from a list; **Server default** unless chosen (§4a).
 - **Timers in Clock app**: the state of "Display over other apps" and a button to its system screen (§8).
 - **New conversation** → clears the saved Hermes session id.
 - **Save** stores the form and returns to the previous screen. Save, Connect and Test ask "Changing the server signs you
   out. Continue?" when the URL differs from the one signed in to; nothing changes on Cancel.
 - *Historical (v0.1):* Username and Password fields and a **Save & test** button.
+
+---
+
+## 1a. Conversation mode (continuous listening)
+
+Setting **Conversation mode** (`continuous_conversation`, default off). Phone card only; the car is unchanged.
+
+- After a **spoken** turn that completed (reply shown, phone actions run, speech finished), the app listens again instead
+  of settling in `Idle`. It does so too when the reply was not spoken aloud. The state goes straight to `Listening`, so
+  the auto-dismiss (§1) does not run between turns; the exchange counts as completed as usual.
+- It does not go on after a typed turn, an error, or a dropped (§4 step 10) or cancelled turn.
+- **End phrases**: when the whole transcript is one of `stop`, `stop listening`, `end conversation`,
+  `end the conversation`, `that's all`, `that's it`, `goodbye`, `good bye`, `bye`, `never mind`, `nevermind` (ignoring case,
+  extra whitespace and trailing `.` `!` `?` `,`), nothing is sent to the gateway and the status says "Conversation ended".
+  Anything more, like "stop the timer", is a normal turn. The phrases only apply while the setting is on.
+- It also ends when nothing is heard, the transcript is empty, the user taps Stop while listening (what was said so far
+  is still answered), starts a new conversation or closes the card, or when the card leaves the screen, even during a
+  reply: the microphone never opens again in the background.
+- The rules are in `ConversationLoop` (pure, JVM-tested).
+
+---
+
+## 1b. Voice barge-in (interrupting a reply by talking)
+
+While the reply to a spoken turn is audible, the user can talk over it. There is no setting. Phone card only.
+
+- **Armed** from the moment playback starts (stream or fetched clip) until it ends, pauses ("Working…"), loses focus or
+  is cancelled, and only while the card is on screen and `RECORD_AUDIO` is granted. Never for typed turns, with
+  "Speak replies" off, or in the car. If the microphone cannot be used, there is no barge-in for that reply: no error,
+  one log line `barge-in: unavailable` (none without the permission).
+- **Capture** (`BargeInRecorder`): 16 kHz mono from `VOICE_COMMUNICATION`. It requires `AcousticEchoCanceler` to be
+  created and enabled (without it the reply's own voice would trigger it: no barge-in for that reply), adds
+  `NoiseSuppressor` when available, and shares the `MicGate`. It holds no audio focus before the detection (the
+  playback holds it); after the detection it takes the recording focus, so another app taking over (a call) ends
+  the recording.
+- **Detection** (`BargeInDetector`, pure), on 100 ms frames: the first 4 frames only count for the floor, the lowest RMS so
+  far. After that 3 frames in a row at or above `clamp(floor * 3, 250, 3000)` whose loudest is at least 1.5x the
+  quietest are speech. A quieter frame starts over; steady echo or noise never triggers.
+- **On detection** the speech stops, its focus is released, and the turn is cancelled as by a mic tap (including the
+  gateway's `session.interrupt`). The state goes to `Listening` and the same recording goes on until 750 ms of silence, 15 s or
+  Stop (`BargeInCapture`, pure). It starts 5 frames before the first frame of speech; the echo before that is dropped,
+  also on Stop. The utterance is then a normal spoken turn, so Conversation mode (§1a) goes on after it.
+- **Ownership**: the recording is a job of its own in `VoiceViewModel` (`bargeInJob`), not a child of the turn. On
+  detection it becomes the `activeJob` in place of the turn it cancels. Cancel, close and new conversation therefore
+  end it before and after detection. When the card leaves the screen, an armed recording ends while the reply may go
+  on, and a detected one is cancelled like any other recording.
+- **Limits**: a reply is speech too, so on a phone with weak echo cancellation its echo can still interrupt it, and
+  speech hardly louder than the echo is not noticed. Very short words (under about 300 ms) do not interrupt.
+
+---
+
+## 1c. Wake word
+
+Setting **Wake word** (`wake_word_enabled`, default off): saying "Hey Hermes" opens the assistant and starts listening.
+Everything up to that point runs on the phone; the comparison needs no network.
+
+- **Settings and enrollment**: the switch asks for `RECORD_AUDIO` if needed and opens the training dialog when nothing is
+  enrolled yet. It shows on while the user wants it *and* `WakeWordService` runs. **Train wake word** records three samples
+  with `VoiceRecorder`; one that is not 0.35–2.2 s long (including the quiet around the word) is refused. Only after the
+  third are they stored, replacing the old ones in one step (`WakeWordStore`: `filesDir/wakeword_templates`, features
+  only). A missing or damaged file counts as not enrolled. Leaving Settings closes the dialog and changes nothing.
+- **Features** (`WakeWordFeatures`, pure): MFCC of 25 ms Hamming windows every 10 ms, pre-emphasis 0.97, 512-point FFT, 26 mel
+  filters from 300 to 8000 Hz, natural log, orthonormal DCT-II, coefficients 1–12, mean over the utterance subtracted.
+- **Matcher** (`WakeWordMatcher`, pure): DTW with a Sakoe-Chiba band of max(8 frames, 30% of the longer sequence) around the
+  corner-to-corner diagonal. The cost is the mean squared difference of the coefficients, divided by the path length; the
+  best of the templates counts. A candidate matches when it is 0.35–2.2 s long and scores at most `THRESHOLD` = 1.5. That
+  is the value to tune on a device: higher wakes more easily, also by mistake.
+- **Service** (`WakeWordService`): a microphone foreground service like `CarMicService`, started only from Settings, not
+  sticky, with a silent notification and Stop. It uses 16 kHz mono from `VOICE_RECOGNITION` and takes no audio focus.
+  `WakeWordCapture` (pure) cuts out utterances with the end-pointing and trimming of `VoiceRecorder`. It logs
+  `wake word: detected` and fixed error words only.
+- **Sharing the microphone**: it holds the `MicGate` while it listens, and lets go within about a frame (100 ms) when one of
+  our activities appears or another recording waits for the gate (`MicGate.isWanted`: assistant, training, the car's
+  phone-microphone fallback). It tries again every 300 ms, 1 s after an error, 2 s after a detection.
+- **Waking**: `MainActivity` with `ACTION_WAKE` and a nonce from `WakeDispatch` (random, in memory, single use, only the latest
+  one valid). With a valid nonce it is an assist launch, including the auto-dismiss, that listens whatever `auto_listen`
+  says. Without one it is a plain launch, so another app cannot switch the microphone on through the exported activity.
+  A recreated activity does not listen again.
+- **Background launch**: started directly only when `clockLaunchAllowed` (§8) holds. Otherwise a notification (channel
+  `wake_word_prompt`) "Tap to talk to Hermes" carries the intent; it is removed when the service stops.
+- **Limits**: it knows only the enrolled voice and pronunciation, and its accuracy depends on those samples and on noise.
+  The microphone indicator stays on and it uses battery. It does not listen while the card or Settings is on screen. A
+  reboot, a reinstall or update, or Android ending the process stops it until it is switched on again.
+
+---
+
+## 1d. Screen context ("see what I see")
+
+Setting **Screen context** (`screen_context`, default **off**): when it is on and the accessibility service below is
+connected, every phone request (spoken and typed) carries a text snapshot of **the last screen that was not Hermes
+Voice's own UI**, so Hermes can answer "what's on my screen?", "read this", "summarise this page". No screenshots,
+images, OCR or extra permissions — only Android's Accessibility access, which the user grants in system Settings.
+
+- **Settings UI**: a **Screen context** switch right after **Conversation mode** (written immediately, also in
+  `persistSettings`), with an indented clickable status row below it: `Screen access: On` when connected, otherwise
+  `Screen access: Off — tap to open Accessibility settings` (opens `Settings.ACTION_ACCESSIBILITY_SETTINGS`; if the
+  intent cannot be resolved the status line says `Open Settings → Accessibility → Hermes Voice screen access`). The
+  row collects `HermesScreenService.activeState`, so it updates after returning from system Settings. No runtime
+  permission dialog. If the pref is on but the service is not connected, requests go out without a screen block.
+- **Service** (`HermesScreenService`, manifest: `exported="true"`,
+  `android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"`, meta-data `@xml/screen_accessibility`):
+  `onServiceConnected` sets the static `activeState` (`StateFlow<Boolean>` + `active` getter); `onUnbind` /
+  `onDestroy` / `onInterrupt` clear it and the snapshot. `res/xml/screen_accessibility.xml` requests only
+  `typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled`, `feedbackGeneric`, `notificationTimeout="300"`,
+  `canRetrieveWindowContent="true"`, `flagDefault|flagRetrieveInteractiveWindows` — no key filtering or gestures.
+  Extraction is skipped entirely while `screen_context` is off.
+- **Events**: the package comes from `event.packageName`, falling back to `rootInActiveWindow?.packageName`. Skipped:
+  our own package (while the Hermes card/Settings is in front the last other-app screen stays the snapshot — also
+  guarded by `AppVisibility.visible`), `com.android.systemui`, and windows of type `TYPE_INPUT_METHOD`, `TYPE_SYSTEM`,
+  `TYPE_ACCESSIBILITY_OVERLAY`, `TYPE_SPLIT_SCREEN_DIVIDER`. The tree is walked from `rootInActiveWindow` when it
+  belongs to that package, else from the matching window's root: `text` and `contentDescription`, top-to-bottom,
+  skipping invisible nodes and `isPassword` nodes, with a visited set, depth cap 40 and node cap 400; nodes are recycled
+  on API < 29 (minSdk 28). Work is throttled to one extraction per package per 250 ms (the first event after a package
+  change always runs); exceptions are swallowed with a fixed-word log (`describeForLog` only).
+- **Snapshot**: `ScreenText.normalize` (trim, drop blanks, collapse whitespace, dedupe consecutive duplicates, cap 120
+  lines / 4000 chars, over-long line truncated) → `ScreenSnapshot(packageName, appLabel, textLines,
+  capturedAtRealtimeMs)` in the in-memory `ScreenContext` holder (`@Volatile`; app label via `PackageManager`, package
+  name as fallback; timestamp `SystemClock.elapsedRealtime()`). No files, prefs, logs or notifications.
+- **Prompt block** (`ScreenContextFormat.block`, pure): null when there are no lines, the snapshot is older than
+  `MAX_AGE_MS = 120_000` (exactly 120 s is still ok) or the timestamp is more than 5 s in the future; otherwise
+
+  ```
+  [Screen context: what was on the user's screen just before they opened Hermes Voice — app "<appLabel>" (<packageName>), captured <N>s ago. Visible text, top to bottom:]
+  <one line per normalised text>
+  [End of screen context. Use it when the user asks about their screen; ignore it otherwise.]
+  ```
+
+  `Prompts.build(userText, screenContext)` inserts the block before the final `User said:` line (blank line around it)
+  and adds one instruction sentence to the context text — only when a block is passed, so the no-context prompt is
+  byte-identical to before. `VoiceViewModel.runAgentTurn` passes
+  `ScreenContext.blockForPrompt(elapsedRealtime, settingsStore.screenContext, HermesScreenService.active)`; the car path
+  is untouched.
+- **Privacy and limits**: the snapshot lives only in process memory and goes only into the gateway prompt text — never
+  into logs, toasts, notifications, prefs, files or spoken status strings. It is the screen just before Hermes opened
+  (text only; no images/canvas and no WebView compositing beyond what the accessibility tree exposes), cleared on
+  service disconnect and when the setting is turned off. Screen text never appears in logs; package labels are not
+  logged either (fixed-word warnings only).
+
+---
+
+## 1e. Song identification ("What song is this?")
+
+Two flows, both ending on the gateway host through the `songid` Hermes plugin (`host/songid/`, installed by its
+`install.sh` to `/opt/data/plugins/songid`; full plan in `docs/SPEC-song-id.md`):
+
+- **By sound** — the song button (music-note `ic_song_id` IconButton between mic and text field, `onSongClick` →
+  `VoiceViewModel.identifySongNow()`) or a spoken "what song is this?" (matched on the STT transcript by the pure
+  `SongIdIntent.isSongRequest` in `transcribeAndRespond`, before the agent turn, so it is fast and cannot hallucinate
+  a title). `runSongId` then: phase `SongListening` ("Listening for music…", mic level bar shown,
+  `completedExchangeSeq` untouched until the result) → `SongRecorder.record` (16 kHz mono PCM16, 100 ms chunks, audio
+  source UNPROCESSED → VOICE_RECOGNITION → MIC, **no** AEC/NS, **no** VAD/trimming, up to 12 s, mic tap ends the clip
+  early via the shared `stopToken`; ≥ 3 s counts, less is "too short"; mic gate + recording focus + `stopOnCancel` as
+  in `VoiceRecorder`) → phase `Identifying` ("Identifying song…", indeterminate bar) → `WavEncoder.encode` →
+  `HermesClient.identifySong(wav)` → `POST /api/plugins/songid/identify` with
+  `{"data_url":"data:audio/wav;base64,…","mime_type":"audio/wav"}` (bearer auth through `executeAuthenticated`,
+  `HermesHttp.audio` 60 s timeouts, one 401 refresh/retry; a 404 throws `SONG_ID_UNAVAILABLE_MESSAGE` = "Song
+  recognition isn't set up on this server"). Match → card `Title — Artist` (+ a second line `Album (Year)` when
+  known), status "Identified", `completedExchangeSeq` bumped (assist auto-dismiss works), and when "Speak replies" is
+  on the spoken line `That's "…" by …, from ….` via `POST /api/audio/speak` + `MediaPlayer` (typed-turn helpers, no
+  stream, no barge-in, TTS failure silent); phase `Speaking` while audible, back to `Idle`/`Identified` after. No match
+  → "Couldn't recognise that song — try again with the music playing". Mic tap while `SongListening` ends the clip and
+  identifies; while `Identifying` it cancels and starts listening. One log line per run, fixed words/numbers only:
+  `song id: listen=…ms identify=…ms source=… bytes=…`.
+- **By lyrics** — a normal voice/typed turn asking which song has certain lyrics; the phone-context prompt names the
+  agent tool `identify_song` (plugin toolset `songid`, one required string arg `lyrics` ≤ 500 chars), which runs
+  `songid.py --lyrics …` on the host (Genius `search/multi` lyric hits, Deezer search fallback) and the agent answers
+  from its result.
+
+**Visualizer meter** (`SongLevelMeter` in `SongRecorder.kt`; display only, the clip is untouched): each 100 ms frame
+the raw peak sample and the RMS of the sample-to-sample difference (cheap pre-emphasis ~+6 dB/oct: mids/highs) are
+each divided by their own running average and added (`highWeight` 0.6), then `tanh(ln(combined) · sensitivity)` with
+`sensitivity` 4.0 — loudness-agnostic (close and distant music swing alike), never pegs, and a steady feature sits at
+1 so it neither dilutes nor biases the other. The only absolute gate is dead silence: average peak `< 3 → 12`. Attack
+0.9 / release 0.35 per frame. Lessons (test phone tests): a fixed gain on the speech scale (`RMS/5000`) and absolute
+floors of 30–150 peak looked flat on a phone mic; mixing the two swings after the `tanh` let a steady high band drag
+the bar down; the first design picked up bass only. `runSongId` also calls `hermesClient.warmConnection()` while
+recording, so DNS/TCP/TLS are done before the upload (Vibe perf review: nothing else material; the host subprocess
+spawn + shazamio import, ~0.4–0.7 s, is the remaining cost).
+
+**Endpoint contract** (plugin routes mounted under `/api/plugins/songid/`, same bearer auth as `/api/audio/*`):
+- `GET /health` → `{"ok":true,"audio":<venv python + script exist>,"lyrics":<script exists>}`.
+- `POST /identify` — JSON body with exactly one of `data_url` (`data:…;base64,…`, mime `audio/wav|x-wav|wave`, decoded
+  ≤ 5 MB) or `lyrics` (≤ 500 chars): 200 with `{"ok":true,"match":{title,artist,album,year,source}|null}`; 400 invalid
+  request/wrong mime, 413 clip too large, 502 recognition failed, 504 timed out (30 s subprocess timeout). The app
+  parses the 200 body with `parseSongIdBody` (`SongId.kt`): `match` object or JSON null, every string via
+  `optStringValue` (strings only, trimmed, ≤ 200 chars), empty album/year → null, unparsable JSON or missing `match`
+  key → `HermesException("Invalid song recognition response")`.
+- `identify_song` agent tool: returns the same JSON as a string; `check_fn` = venv python + script exist.
+
+**Clip format**: WAV, 16 kHz, mono, PCM16, 3–12 s (recorded up to 12 s, ≥ 3 s required).
+
+**Privacy**: the clip goes only to the app's own gateway (bearer-authenticated), which queries Shazam from the host;
+lyric words go to Genius/Deezer from the host. App and plugin logs carry fixed words/numbers only — no titles, artists,
+lyrics, clip bytes or raw exceptions; the plugin never echoes stderr; the temp clip file is deleted in `finally`.
+
+**Limits**: Shazam needs roughly 5–12 s of clear audio; short/ambiguous lyric fragments can misidentify (best effort,
+never certainty); the sound flow needs the `songid` plugin in `plugins.enabled` on the gateway (otherwise the app
+shows the 404 message).
 
 ---
 
@@ -105,9 +306,13 @@ needed — the main activity opens the card when launched normally):
 | `token_expires_at` | long | `0` |
 | `speak_replies` | boolean | `true` |
 | `auto_listen` | boolean | `false` |
+| `continuous_conversation` | boolean | `false` — Conversation mode (§1a) |
+| `wake_word_enabled` | boolean | `false` — Wake word (§1c) |
+| `screen_context` | boolean | `false` — Screen context (§1d) |
 | `asked_notifications` | boolean | `false` — the notification permission was requested once |
 | `username`, `password`, `cookies` | string | *historical (v0.1)*: only deleted when still present |
 | `session_id` | string | `""` — Hermes session used for the voice conversation |
+| `agent_profile` | string | `""` — the Hermes profile that answers, `""` = server default (§4a) |
 | `reminders` | string | `"[]"` — JSON array of pending reminders |
 | `clock_alarms` | string | `"[]"` — JSON array of pending timers and alarms (§9a) |
 
@@ -281,6 +486,38 @@ response carries the rotated refresh token. All clients derive from one process-
 Use a `Channel`/`LinkedBlockingQueue` or `CompletableDeferred` map keyed by request id inside the
 `WebSocketListener` (`onMessage`, `onFailure`, `onClosed`); convert failures into exceptions the ViewModel shows.
 Note the gateway is fine with one JSON message per WebSocket text frame.
+
+---
+
+## 4a. Choose the agent (profile) (since v0.5.7)
+
+One gateway serves several Hermes profiles ("agents"), each with its own model, memory and session store.
+
+**Protocol**
+- `GET {base}/api/profiles` (authenticated) → `200 {"profiles":[{"name":"default","display_name":"","is_default":true,
+  "model":"…",…},…],…}`. Rows with a blank `name` are skipped; a blank `display_name` falls back to `name`.
+- `session.create`, `session.resume`, `prompt.submit` and `session.interrupt` accept an optional
+  `"profile":"<name>"`. Without it the gateway's launch profile is meant. Never send `"profile":""`.
+- A session id belongs to one profile's store: `session.resume` with another profile, or without one for a session of a
+  non-default profile, answers `4001 not_found`.
+- A deleted or unserved profile answers `4001` with message and `data.reason` `profile_mismatch` (canonical gateway), or
+  `4064` (legacy).
+- `prompt.cancel` does not declare `profile` in its contract, but the gateway strips a non-empty one for it
+  (`_PROFILE_IMPLICIT`), so sending it is accepted and harmless.
+
+**Client**
+- `agent_profile` (§2) is sent as `profile` in those five calls, for turns from every surface (card, car). When it is
+  blank the frames are exactly those of §4.
+- Choosing another agent clears the saved session id and bumps the session generation, like **New conversation**; the old
+  conversation stays on the server. Changing the server forgets the agent, signing out keeps it.
+- A prepared connection (§4 step 9) is only reused for the profile it was prepared for.
+- If `session.create` or `session.resume` with `profile` answers `4001 invalid_params` (an older gateway), the turn
+  fails with "This server can't switch agents — update Hermes or choose Server default". It is never asked again without
+  `profile`: the prompt would silently go to the server's own agent. `session.resume` is only retried without
+  `omit_messages`; if that is refused too, `session.create` is tried and raises the message.
+- `4001 profile_mismatch` fails the turn with "Agent '<profile>' is not available on this server"; any other error,
+  including the legacy `4064`, with the gateway's message. Neither is retried without `profile`, and the saved session
+  id is kept.
 
 ---
 
@@ -460,7 +697,7 @@ The fallback for when the system Clock app cannot be launched, does not exist or
 `app/src/main/AndroidManifest.xml`:
 - permissions: `INTERNET`, `RECORD_AUDIO`, `POST_NOTIFICATIONS`, `READ_CONTACTS`, `SCHEDULE_EXACT_ALARM`,
   `USE_EXACT_ALARM`, `RECEIVE_BOOT_COMPLETED`, `VIBRATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`
-  (`AuthCallbackService`), `FOREGROUND_SERVICE_MICROPHONE` (`CarMicService`), `SYSTEM_ALERT_WINDOW` (Clock app launches
+  (`AuthCallbackService`), `FOREGROUND_SERVICE_MICROPHONE` (`CarMicService`, `WakeWordService`), `SYSTEM_ALERT_WINDOW` (Clock app launches
   from the car, §8), `com.android.alarm.permission.SET_ALARM` (required by the AOSP Clock app for its intents).
 - `<uses-feature android:name="android.hardware.camera.flash" android:required="false" />`
 - `<queries>`: MAIN+LAUNCHER intent (to list launchable apps), `tel:` VIEW, `tel:` DIAL, `https:` VIEW,
@@ -473,7 +710,8 @@ The fallback for when the system Clock app cannot be launched, does not exist or
   2. `android.intent.action.ASSIST` + `android.intent.category.DEFAULT`
 - `SettingsActivity`: `exported="false"`.
 - `<application android:name=".HermesVoiceApp">` (registers `AppVisibility`, re-arms alarms, deletes old speech files).
-- Services: `AuthCallbackService` (`dataSync`) and `CarMicService` (`microphone`), both `exported="false"`;
+- Services: `AuthCallbackService` (`dataSync`) and `CarMicService`, `WakeWordService` (`microphone`), all `exported="false"`;
+  `HermesScreenService` (`exported="true"`, `BIND_ACCESSIBILITY_SERVICE` + `@xml/screen_accessibility`, §1d);
   `.car.HermesCarAppService`, `exported="true"` and restricted by its host allowlist, plus the two car `<meta-data>`
   entries (`SPEC-car.md`).
 - `ReminderReceiver`, `ClockReceiver`: `exported="false"`; `BootReceiver`: `exported="true"` with `android.intent.action.BOOT_COMPLETED`.
@@ -495,7 +733,8 @@ Resources:
 ## 10a. Security invariants and limits
 
 Details and reasons are in `SPEC-security.md`; these must keep holding:
-- External text (`--es prompt`) only prefills the input; auto-listen is off by default.
+- External text (`--es prompt`) only prefills the input; auto-listen is off by default, and `ACTION_WAKE` only listens with
+  the app's own one-time nonce (§1c).
 - Bearer tokens go only to the server that issued them, never over plain `http://` to a public host; redirects are not
   followed. Tokens, transcripts, reply text and audio are never logged; car logs name an exception by type and HTTP status
   only (`describeForLog`).
@@ -520,7 +759,8 @@ Details and reasons are in `SPEC-security.md`; these must keep holding:
 ```
 MainActivity.kt        Assist overlay activity: Compose UI + permissions + orchestration via VoiceViewModel
 VoiceViewModel.kt      State machine (UiState), calls HermesClient / VoiceRecorder / SpeakStream / DeviceActions
-SettingsActivity.kt    Settings form (also Compose): server, sign-in, switches, Clock app permission
+ConversationLoop.kt    when Conversation mode listens again, end phrases (pure, JVM-tested; §1a)
+SettingsActivity.kt    Settings form (also Compose): server, sign-in, agent, switches, Clock app permission
 SettingsStore.kt       SharedPreferences wrapper (§2) + URL helpers + auth/session generations
 AppSupport.kt          shared helpers: log tag, permission and channel checks
 
@@ -530,7 +770,8 @@ AuthCallbackService.kt dataSync foreground service while the browser sign-in run
 AuthSession.kt         access tokens: process-wide single-flight refresh, guarded against sign-out/new sign-in
 HermesHttp.kt          the shared OkHttp clients
 CancellableCalls.kt    cancellable HTTP calls with a response size limit
-HermesClient.kt        token exchange, wsTicket, transcribe, speak, openSpeakStream, runTurn; TurnPreparation
+HermesClient.kt        token exchange, wsTicket, transcribe, speak, openSpeakStream, listProfiles, runTurn; TurnPreparation
+AgentProfile.kt        the server's agents and the rows of the picker (pure, JVM-tested; §4a)
 
 GatewayTurnRunner.kt   one turn over the gateway WebSocket: prepare, ping, resume/create, submit, stop
 GatewayTurn.kt         which events belong to our prompt, and how the turn ended (pure, JVM-tested)
@@ -543,12 +784,27 @@ Prompts.kt             prompt builder (§6)
 VoiceRecorder.kt       AudioRecord loop using VoiceEndpointer; returns a RecordingResult
 RecordingControl.kt    per-recording stop token, stop-on-cancel, one-recording-at-a-time microphone gate
 FocusHold.kt           audio focus of the phone path: one balanced request per recording / reply
+BargeInRecorder.kt     microphone while a reply is spoken: echo canceller, no audio focus (§1b)
+BargeInCapture.kt      pure: the frames of a barge-in recording, from detection to the end of the utterance
+BargeInDetector.kt     pure: speech over a playing reply
 VoiceEndpointer.kt     pure VAD state machine
 AdaptiveSpeechLevel.kt pure noise floor and speech threshold
 PcmFrameAssembler.kt   pure: fixed-size frames from short reads
 PcmTrim.kt             pure: cuts off non-speech before the upload (§5)
 WavEncoder.kt          pure WAV encoding
 CarMicService.kt       microphone foreground service for the car's phone-mic fallback
+
+WakeWordService.kt     microphone foreground service: listens for the wake word and opens the assistant (§1c)
+WakeWordCapture.kt     pure: cuts the microphone's frames into utterances
+WakeWordFeatures.kt    pure MFCC extraction
+WakeWordMatcher.kt     pure DTW matcher and its threshold
+WakeWordStore.kt       the enrolled samples' features in an app-private file (JVM-tested)
+WakeWordTraining.kt    the training row and dialog in Settings
+WakeDispatch.kt        pure one-shot nonce that proves a wake launch is ours
+
+HermesScreenService.kt accessibility service: text snapshot of the last other-app screen (§1d)
+ScreenText.kt          pure: normalisation and the prompt block of a snapshot (JVM-tested)
+ScreenContext.kt       the in-memory snapshot holder (JVM-tested)
 
 SpeakStream.kt         streaming TTS: socket, AudioTrack writer, stall watchdog; SpeakStreamSession (§3.4)
 SpeakableText.kt       pure: which part of the streamed reply may be spoken
@@ -573,7 +829,7 @@ car/CarTexts.kt             pure text fitting and captions
 
 Recording and playback (since v0.5.0): the stop token is created before "Listening…" is shown and is never reset, so
 an early Stop counts. Cancelling a turn stops `AudioRecord` even while `read()` is blocked, and a new recording waits
-up to 1 s for the previous one to release the microphone. Recording holds transient-exclusive audio focus and a spoken
+up to 1 s for the previous one to release the microphone. Recording (except barge-in, §1b) holds transient-exclusive audio focus and a spoken
 reply transient-may-duck focus; losing focus ends the recording (discarded) or the speech (the text stays), and it is
 not requested again. A `FocusHold` released before or while it is acquired never keeps focus. A refused request (e.g. during a call) is logged and does not block recording or speech.
 
@@ -592,18 +848,20 @@ Unit tests (`app/src/test/java/com/hermesvoice/`, JUnit 4 only, no Android frame
 - Sign-in: `PkceTest`, `NativeAuthTest`, `CallbackParserTest`, `CallbackServerTest`, `AuthSessionTest`,
   `SettingsStoreAuthTest`.
 - Turns: `GatewayTurnRunnerTest`, `GatewayTurnTest` (against `FakeGateway`), `HermesClientHelpersTest`,
-  `CancellableCallsTest`, `StreamedTextTest`, `TurnGuardTest`, `TurnTimingTest`, `UiStateTest`.
-- Audio: `PcmFrameAssemblerTest`, `PcmTrimTest`, `AdaptiveSpeechLevelTest`, `RecordingControlTest`, `FocusHoldTest`,
+  `AgentProfileTest`, `CancellableCallsTest`, `StreamedTextTest`, `TurnGuardTest`, `TurnTimingTest`, `UiStateTest`,
+  `ConversationLoopTest`.
+- Audio: `BargeInDetectorTest`, `BargeInCaptureTest`, `PcmFrameAssemblerTest`, `PcmTrimTest`, `AdaptiveSpeechLevelTest`, `RecordingControlTest`, `FocusHoldTest`,
   `SpeakStreamTest`, `SpeakableTextTest`, `SpeechFilesTest`.
 - Actions: `DeviceActionGuardsTest`, `DeviceActionsRunTest`, `ActivityLaunchTest`, `ReminderStoreTest`,
   `ReminderTimeTest`, `ClockStoreTest`, `ClockTimeTest`.
+- Wake word: `WakeWordFeaturesTest`, `WakeWordMatcherTest`, `WakeWordCaptureTest`, `WakeWordStoreTest`, `WakeDispatchTest`.
 - Car (`car/`): `CarTextsTest`, `CarMicDiagnosticsTest`, `CarMicRetryTest`.
 
 ---
 
 ## 11a. Known limits and next steps
 
-- Done: streaming TTS for spoken phone turns, interrupting speech with the mic button.
+- Done: streaming TTS for spoken phone turns, interrupting speech with the mic button or by talking (§1b).
 - The car still fetches one clip per reply (`POST /api/audio/speak`, `MediaPlayer`); so do typed turns.
 - Transcription is not streamed: the recording is uploaded after the user stops speaking.
 - After an ambiguous mid-turn failure the app cannot tell whether the request was carried out; it only says that it may
@@ -611,7 +869,10 @@ Unit tests (`app/src/test/java/com/hermesvoice/`, JUnit 4 only, no Android frame
 - Audio that arrives much faster than it plays is cut off at the 4 MiB queue limit (about 87 s at 24 kHz mono).
 - A speech provider that fails after some audio still ends with `end`, so the app cannot tell and reports it as played.
 - In-app alarms cannot be listed or cancelled in the app, and in-app timers follow the wall clock.
-- To check on a device, in a car or on a live gateway: phone actions with `voice.concise_responses` on and off, the Clock
+- Not done: screen context and camera input.
+- To check on a device, in a car or on a live gateway: the wake word (threshold with real voices, false wakes, battery,
+  background launch), voice barge-in (echo levels, echo canceller, recording during
+  playback), phone actions with `voice.concise_responses` on and off, the Clock
   app from the car and with several clock apps, a network change while speaking, a call during car speech and recording.
 
 ---

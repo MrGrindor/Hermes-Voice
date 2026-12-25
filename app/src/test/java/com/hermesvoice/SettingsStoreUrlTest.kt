@@ -241,4 +241,13 @@ class SettingsStoreUrlTest {
             assertEquals(url, ServerUrl.requireSecureUrl(url))
         }
     }
+
+    @Test
+    fun invalidUrlIsNotRepeatedInTheError() {
+        for (url in listOf("https://user:secret@exa mple.com", "https://user:secret@example.com/%zz", "https://")) {
+            val e = assertThrows(url, IllegalArgumentException::class.java) { ServerUrl.normalizeBaseUrl(url) }
+            assertEquals(url, "Invalid server URL", e.message)
+            assertEquals(url, null, e.cause)
+        }
+    }
 }

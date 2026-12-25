@@ -158,4 +158,64 @@ class SettingsStoreAuthTest {
         assertBumped(true, "sign-out")
         assertEquals(last, SettingsStore(prefs).sessionGeneration())
     }
+
+    @Test
+    fun choosingAnotherAgentStartsANewConversationInOneEdit() {
+        assertEquals("", settings.agentProfile)
+        signIn()
+        val commits = prefs.commits
+        val generation = settings.sessionGeneration()
+        settings.agentProfile = " work "
+        assertEquals("work", settings.agentProfile)
+        assertEquals("", settings.sessionId)
+        assertEquals(commits + 1, prefs.commits)
+        assertNotEquals(generation, settings.sessionGeneration())
+    }
+
+    @Test
+    fun conversationModeIsOffUntilSwitchedOn() {
+        assertFalse(settings.continuousConversation)
+        settings.continuousConversation = true
+        assertTrue(SettingsStore(prefs).continuousConversation)
+        assertTrue(prefs.getBoolean("continuous_conversation", false))
+    }
+
+    @Test
+    fun theWakeWordIsOffUntilSwitchedOn() {
+        assertFalse(settings.wakeWordEnabled)
+        settings.wakeWordEnabled = true
+        assertTrue(SettingsStore(prefs).wakeWordEnabled)
+        assertTrue(prefs.getBoolean("wake_word_enabled", false))
+    }
+
+    @Test
+    fun screenContextIsOffUntilSwitchedOn() {
+        assertFalse(settings.screenContext)
+        settings.screenContext = true
+        assertTrue(SettingsStore(prefs).screenContext)
+        assertTrue(prefs.getBoolean("screen_context", false))
+    }
+
+    @Test
+    fun choosingTheSameAgentKeepsTheConversation() {
+        signIn()
+        settings.agentProfile = "work"
+        settings.sessionId = "s2"
+        val generation = settings.sessionGeneration()
+        settings.agentProfile = " work "
+        assertEquals("s2", settings.sessionId)
+        assertEquals(generation, settings.sessionGeneration())
+    }
+
+    @Test
+    fun theAgentBelongsToTheServerNotToTheSignIn() {
+        signIn()
+        settings.agentProfile = "work"
+        settings.clearAuth()
+        assertEquals("work", settings.agentProfile)
+        settings.changeServer("https://a.example/")
+        assertEquals("work", settings.agentProfile)
+        settings.changeServer("https://b.example")
+        assertEquals("", settings.agentProfile)
+    }
 }

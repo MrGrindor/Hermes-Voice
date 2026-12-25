@@ -1,0 +1,8 @@
+name: songid
+label: Song ID
+version: "0.1.0"
+manifest_version: 2
+requires_hermes: ">=0.23.6"
+description: "Identify a song from a short audio clip or from lyric words (Shazam via shazamio; Genius/Deezer lyric search)."
+provides_tools:
+  - identify_song

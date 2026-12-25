@@ -18,17 +18,17 @@ internal fun parseCompletion(payload: JSONObject, streamedText: String): TurnRes
     val outcome = payload.optNonNullString("outcome").lowercase()
     val status = payload.optNonNullString("status").lowercase()
     val error = errorText(payload)
-    if (outcome in SUCCESS_VALUES && status in SUCCESS_VALUES && error.isEmpty()) {
+    if (outcome in SUCCESS_VALUES && status in SUCCESS_VALUES && !reportsError(payload)) {
         return TurnResult.Reply(payload.optRawString("text").ifEmpty { streamedText })
     }
-    val surface = payload.optJSONObject("error_surface")?.optNonNullString("message").orEmpty()
-    val warning = payload.optNonNullString("warning")
+    val surface = payload.optJSONObject("error_surface")?.optStringValue("message").orEmpty()
+    val warning = payload.optStringValue("warning")
     val message = if (outcome in STOPPED_VALUES || status in STOPPED_VALUES) {
         // "text" is only the partial answer here, never the reason.
         error.ifEmpty { surface }.ifEmpty { warning }.ifEmpty { "Run cancelled" }
     } else {
         error.ifEmpty { surface }
-            .ifEmpty { payload.optNonNullString("text") }
+            .ifEmpty { payload.optStringValue("text") }
             .ifEmpty { warning }
             .ifEmpty { "Run failed" }
     }
@@ -38,10 +38,20 @@ internal fun parseCompletion(payload: JSONObject, streamedText: String): TurnRes
 private val SUCCESS_VALUES = setOf("", "complete", "completed")
 private val STOPPED_VALUES = setOf("cancelled", "interrupted")
 
-/** `error` as plain text, whether the server sent a string or an object with a `message`. */
+/** `error` as plain text, whether the server sent a string or an object with a `message`; else "". */
 private fun errorText(payload: JSONObject): String =
-    payload.optJSONObject("error")?.optNonNullString("message")
-        ?: payload.optNonNullString("error")
+    payload.optJSONObject("error")?.optStringValue("message")
+        ?: payload.optStringValue("error")
+
+/**
+ * Whether `error` says anything, also in a form that [errorText] does not show: a string that is not
+ * blank, or any object or array, which is a failure whatever it contains (and is never shown).
+ */
+private fun reportsError(payload: JSONObject): Boolean = when (val error = payload.opt("error")) {
+    null, JSONObject.NULL -> false
+    is String -> error.isNotBlank()
+    else -> true
+}
 
 /** A request to the gateway: JSON-RPC method and params. */
 internal class GatewayRequest(val method: String, val params: JSONObject)
@@ -110,10 +120,11 @@ internal class GatewayTurn(
      * What stops this turn on the server, or null when it was not admitted. `session.interrupt` is
      * fenced on the running turn's `execution_generation`; a turn still queued behind another one
      * has none, and interrupting would hit that other turn, so it is withdrawn by its admission id.
+     * A non-blank [profile] names the profile the session belongs to.
      */
-    fun stopRequest(): GatewayRequest? = synchronized(lock) {
+    fun stopRequest(profile: String = ""): GatewayRequest? = synchronized(lock) {
         if (stage != Stage.Admitted) return@synchronized null
-        val params = JSONObject().put("session_id", sessionId)
+        val params = JSONObject().put("session_id", sessionId).putProfile(profile)
         val running = generation
         when {
             running != null -> GatewayRequest("session.interrupt", params.put("execution_generation", running))
@@ -139,7 +150,7 @@ internal class GatewayTurn(
             }
             "run.failed", "run.cancelled" -> {
                 val message = errorText(payload)
-                    .ifBlank { payload.optNonNullString("message") }
+                    .ifBlank { payload.optStringValue("message") }
                     .ifBlank { streamedText.toString() }
                     .ifBlank { if (type == "run.cancelled") "Run cancelled" else "Run failed" }
                 fail(HermesException(message))

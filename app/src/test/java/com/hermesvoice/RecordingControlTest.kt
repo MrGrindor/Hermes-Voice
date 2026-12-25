@@ -145,4 +145,21 @@ class RecordingControlTest {
         first.cancelAndJoin()
         assertEquals("recorded", gate.hold(busy = { "busy" }) { "recorded" })
     }
+
+    @Test
+    fun theGateTellsWhetherARecordingIsWaiting() = runTest {
+        val gate = MicGate(waitMs = 1_000)
+        val holder = launch { gate.hold(busy = { }) { awaitCancellation() } }
+        runCurrent()
+        assertFalse(gate.isWanted)
+        val gaveUp = async { gate.hold(busy = { "busy" }) { "recorded" } }
+        val cancelled = launch { gate.hold(busy = { }) { } }
+        runCurrent()
+        assertTrue(gate.isWanted)
+        cancelled.cancelAndJoin()
+        assertTrue(gate.isWanted)
+        assertEquals("busy", gaveUp.await())
+        assertFalse(gate.isWanted)
+        holder.cancelAndJoin()
+    }
 }

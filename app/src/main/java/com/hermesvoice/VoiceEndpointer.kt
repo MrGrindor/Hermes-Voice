@@ -5,7 +5,8 @@ import kotlin.math.sqrt
 /**
  * Decides from frame levels when an utterance has ended. By default speech is anything at or above
  * [speechThresholdRms]; with [adaptiveLevel] (car and phone microphones) that level follows the
- * noise floor.
+ * noise floor. With [speechAlreadyDetected] the first frame is already part of an utterance (barge-in),
+ * so only its end is looked for.
  */
 class VoiceEndpointer(
     val frameMs: Long = 100L,
@@ -15,6 +16,7 @@ class VoiceEndpointer(
     val noSpeechTimeoutMs: Long = 6000L,
     val maxDurationMs: Long = 15000L,
     private val adaptiveLevel: AdaptiveSpeechLevel? = null,
+    speechAlreadyDetected: Boolean = false,
 ) {
     enum class Decision {
         CONTINUE,
@@ -25,7 +27,7 @@ class VoiceEndpointer(
     var elapsedMs: Long = 0L
         private set
 
-    var speechDetected: Boolean = false
+    var speechDetected: Boolean = speechAlreadyDetected
         private set
 
     /** 0-based index of the frame that first set [speechDetected]; speech itself began a little earlier. */

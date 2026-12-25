@@ -49,7 +49,7 @@ class CarMicService : Service() {
             // SecurityException (no microphone permission) or IllegalStateException (not allowed
             // to start from the background): leave the service off and let the car screen show the
             // "turn on Car mic" hint.
-            Log.w(LOG_TAG, "Car mic service could not start: ${e.message}")
+            Log.w(LOG_TAG, "Car mic service could not start: ${describeForLog(e)}")
             leaveForeground(startId)
         }
         return START_NOT_STICKY
@@ -127,10 +127,10 @@ class CarMicService : Service() {
                 ContextCompat.startForegroundService(context, Intent(context, CarMicService::class.java))
                 true
             } catch (e: IllegalStateException) {
-                Log.w(LOG_TAG, "Unable to start Car mic service: ${e.message}")
+                Log.w(LOG_TAG, "Unable to start Car mic service: ${describeForLog(e)}")
                 false
             } catch (e: SecurityException) {
-                Log.w(LOG_TAG, "Unable to start Car mic service: ${e.message}")
+                Log.w(LOG_TAG, "Unable to start Car mic service: ${describeForLog(e)}")
                 false
             }
         }
@@ -144,7 +144,7 @@ class CarMicService : Service() {
             try {
                 context.startService(intent)
             } catch (e: IllegalStateException) {
-                Log.w(LOG_TAG, "Unable to send stop to Car mic service: ${e.message}")
+                Log.w(LOG_TAG, "Unable to send stop to Car mic service: ${describeForLog(e)}")
                 // Active means startForeground() is behind us, so stopping directly is safe.
                 if (active) context.stopService(intent)
             }

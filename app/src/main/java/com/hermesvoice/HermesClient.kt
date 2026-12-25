@@ -16,6 +16,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.WebSocket
 import org.json.JSONObject
 import java.net.URLEncoder
 import kotlin.coroutines.CoroutineContext
@@ -39,11 +40,14 @@ data class TtsAudio(
  * Talks to the Hermes server: native sign-in token exchange/refresh, the audio REST endpoints and
  * one prompt turn per call over the gateway JSON-RPC WebSocket.
  */
-class HermesClient(
+class HermesClient internal constructor(
     private val settings: SettingsStore,
+    webSockets: WebSocket.Factory,
 ) {
+    constructor(settings: SettingsStore) : this(settings, HermesHttp.webSocket)
+
     private val httpClient = HermesHttp.api
-    private val gatewayTurns = GatewayTurnRunner(HermesHttp.webSocket, settings)
+    private val gatewayTurns = GatewayTurnRunner(webSockets, settings)
     private val session = AuthSession(settings, sendRefresh = ::sendRefresh)
 
     // ---- Sign-in ---------------------------------------------------------------------------
@@ -99,6 +103,14 @@ class HermesClient(
         parseOkResponse(body, "Invalid response from voice-config", "Voice config unavailable")
     }
 
+    /** The agents (Hermes profiles) of the server. */
+    internal suspend fun listProfiles(): List<AgentProfile> = withContext(Dispatchers.IO) {
+        val body = executeAuthenticated(httpClient) { base, accessToken ->
+            jsonRequest("$base/api/profiles", accessToken = accessToken)
+        }
+        parseAgentProfiles(body)
+    }
+
     suspend fun transcribe(wavBytes: ByteArray): String = withContext(Dispatchers.IO) {
         val b64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
         val payload = JSONObject()
@@ -119,6 +131,26 @@ class HermesClient(
         }
         val json = parseOkResponse(body, "Invalid TTS response", "Speech synthesis failed")
         decodeDataUrl(json.optNonNullString("data_url"))
+    }
+
+    /**
+     * Sends a 16 kHz mono WAV clip to the gateway's `songid` plugin (Shazam on the host) and parses
+     * its answer. A 404 means the plugin is not mounted on that server.
+     */
+    suspend fun identifySong(wavBytes: ByteArray): SongIdResult = withContext(Dispatchers.IO) {
+        val b64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+        val payload = JSONObject()
+            .put("data_url", "data:audio/wav;base64,$b64")
+            .put("mime_type", "audio/wav")
+            .toString()
+        val body = executeAuthenticated(
+            HermesHttp.audio,
+            notFoundMessage = SONG_ID_UNAVAILABLE_MESSAGE,
+            failureMessage = "Song recognition failed",
+        ) { base, accessToken ->
+            jsonRequest("$base$SONG_ID_PATH", payload, accessToken)
+        }
+        parseSongIdBody(body)
     }
 
     /**
@@ -186,14 +218,16 @@ class HermesClient(
         val generation = settings.authGeneration()
         val (baseUrl, wsUrl) = fetchTicketedWsUrl()
         val wsRequest = Request.Builder().url(wsUrl).build()
-        gatewayTurns.prepare(wsRequest, baseUrl, generation)
+        // Read last: fetching the ticket takes a moment, in which the user may switch agents.
+        gatewayTurns.prepare(wsRequest, baseUrl, generation, settings.agentProfile.trim())
     }
 
     /**
-     * Sends [promptText] in the saved (or a new) gateway session and returns the final reply.
+     * Sends [promptText] to the chosen agent, in the saved (or a new) gateway session, and returns
+     * the final reply.
      * [onDelta] receives the accumulated streamed text so far; [onStatus] short status hints.
      * [voiceTurn] tells the server the prompt was spoken; [onConnected] is called right before it is sent.
-     * When [prepared] is provided and still valid for the current auth/session, it is reused;
+     * When [prepared] is provided and still valid for the current auth/session/agent, it is reused;
      * otherwise it is closed and a fresh connection is opened. Ownership of [prepared] passes here.
      * [onSessionSaved] is called for each change the turn itself makes to the saved session id.
      */
@@ -221,6 +255,7 @@ class HermesClient(
                     onConnected = onConnected,
                     prepared = usablePrepared,
                     onSessionSaved = onSessionSaved,
+                    profile = settings.agentProfile.trim(),
                 )
             }
         } finally {
@@ -279,9 +314,12 @@ class HermesClient(
      * Runs an authenticated request, refreshing once (single-flight) and retrying on HTTP 401.
      * [buildRequest] gets the server and the access token of one sign-in, so a token never travels
      * to a server that did not issue it. Returns the response body of a successful response.
+     * A 404 with [notFoundMessage] set (a route this server does not have) throws that message.
      */
     private suspend fun executeAuthenticated(
         client: OkHttpClient,
+        notFoundMessage: String? = null,
+        failureMessage: String = "Request failed",
         buildRequest: (base: String, accessToken: String) -> Request,
     ): String {
         suspend fun send(auth: AuthSnapshot): RawResponse =
@@ -297,7 +335,10 @@ class HermesClient(
             }
         }
         if (!response.isSuccessful) {
-            throw HermesException(extractError(response.code, response.body, "Request failed"))
+            if (response.code == 404 && notFoundMessage != null) {
+                throw HermesException(notFoundMessage)
+            }
+            throw HermesException(extractError(response.code, response.body, failureMessage))
         }
         return response.body
     }
@@ -323,8 +364,17 @@ class HermesClient(
     companion object {
         const val SESSION_EXPIRED_MESSAGE = "Session expired — open Settings and tap Connect"
 
+        /** A chosen agent (profile) that the server cannot switch to: the turn is not sent elsewhere. */
+        const val SWITCH_AGENTS_MESSAGE = "This server can't switch agents — update Hermes or choose Server default"
+
         /** Shown when signed in but the server did not provide an account name. */
         const val DEFAULT_CONNECTION_LABEL = "Connected"
+
+        /** The gateway `songid` plugin's identify route (mounted under `/api/plugins/songid/`). */
+        const val SONG_ID_PATH = "/api/plugins/songid/identify"
+
+        /** A 404 from [SONG_ID_PATH]: the plugin is not enabled on that server. */
+        const val SONG_ID_UNAVAILABLE_MESSAGE = "Song recognition isn't set up on this server"
 
         internal const val GATEWAY_WS_PATH = "/api/ws"
         internal const val SPEAK_STREAM_WS_PATH = "/api/audio/speak-stream"
@@ -354,9 +404,9 @@ class HermesClient(
 
         internal fun extractError(code: Int, body: String, fallback: String): String {
             val json = parseJsonOrNull(body)
-            val detail = json?.optNonNullString("detail").orEmpty()
-                .ifEmpty { json?.optNonNullString("error").orEmpty() }
-                .ifEmpty { json?.optNonNullString("message").orEmpty() }
+            val detail = json?.optStringValue("detail").orEmpty()
+                .ifEmpty { json?.optStringValue("error").orEmpty() }
+                .ifEmpty { json?.optStringValue("message").orEmpty() }
             return when {
                 detail.isNotEmpty() -> detail
                 code == 429 -> "Rate limited (429)"

@@ -44,7 +44,7 @@ internal object ClockAlarms {
         try {
             store(appContext).rearm(System.currentTimeMillis()) { entry, alarmAt -> arm(appContext, entry, alarmAt) }
         } catch (e: Exception) {
-            Log.w(LOG_TAG, "re-arming timers and alarms failed: ${e.message}")
+            Log.w(LOG_TAG, "re-arming timers and alarms failed: ${describeForLog(e)}")
         }
     }
 
@@ -104,7 +104,7 @@ internal object ClockAlarms {
         alarmManager.setAlarmClock(AlarmManager.AlarmClockInfo(alarmAt, openApp(context)), operation)
         true
     } catch (e: RuntimeException) {
-        Log.w(LOG_TAG, "setAlarmClock failed: ${e.message}")
+        Log.w(LOG_TAG, "setAlarmClock failed: ${describeForLog(e)}")
         false
     }
 
@@ -112,7 +112,7 @@ internal object ClockAlarms {
         alarmManager.setExactOrInexact(alarmAt, operation)
         true
     } catch (e: RuntimeException) {
-        Log.w(LOG_TAG, "setting an alarm failed: ${e.message}")
+        Log.w(LOG_TAG, "setting an alarm failed: ${describeForLog(e)}")
         false
     }
 
@@ -170,7 +170,7 @@ internal object ClockAlarms {
         try {
             NotificationManagerCompat.from(context).notify(tag, NOTIFICATION_ID, notification)
         } catch (e: RuntimeException) {
-            Log.w(LOG_TAG, "timer/alarm notification failed: ${e.message}")
+            Log.w(LOG_TAG, "timer/alarm notification failed: ${describeForLog(e)}")
         }
     }
 

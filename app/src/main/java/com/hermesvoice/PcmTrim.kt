@@ -3,7 +3,7 @@ package com.hermesvoice
 /** Drops the non-speech around an utterance, so less audio is uploaded and transcribed. */
 internal object PcmTrim {
     /** Frames from the onset of speech until [VoiceEndpointer] reports it (its `minSpeechMs`). */
-    private const val DETECTION_FRAMES = 3
+    const val DETECTION_FRAMES = 3
 
     /**
      * The part of [frames] from [preRollFrames] before speech began until [postRollFrames] after it
@@ -35,5 +35,15 @@ internal object PcmTrim {
         val end = if (lastLoud >= 0) minOf(lastLoud + postRollFrames, frames.lastIndex) else frames.lastIndex
 
         return frames.subList(start, maxOf(start, end) + 1)
+    }
+
+    fun flatten(frames: List<ShortArray>): ShortArray {
+        val out = ShortArray(frames.sumOf { it.size })
+        var offset = 0
+        for (frame in frames) {
+            frame.copyInto(out, offset)
+            offset += frame.size
+        }
+        return out
     }
 }

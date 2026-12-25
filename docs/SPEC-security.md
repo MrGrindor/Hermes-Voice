@@ -101,8 +101,8 @@ green (update them where the spec changes behaviour) and add the tests named bel
   (`AuthCallbackService.postResultNotification`), set `.setVisibility(NotificationCompat.VISIBILITY_PRIVATE)`
   and a generic `.setPublicVersion(...)` (a NotificationCompat.Builder on the same channel with the app icon,
   title "Hermes Voice", text "Reminder" / "Sign-in updated", no personal text).
-- `NativeAuthFlow`: do not log the account label/email — log `"signed in"` (and `"sign-in failed: <message>"`,
-  already fine). Notification text may still include the label (now private visibility).
+- `NativeAuthFlow`: do not log the account label/email — log `"signed in"` / `"sign-in failed"`. Logs
+  record only the state/reason class, never the server's or OAuth provider's message. Notification text may still include the label (now private visibility).
 - TTS temp file: delete the `tts_*.ext` file when playback completes or errors (`MediaPlayer` onCompletion /
   onError) — in `VoiceViewModel.playAudioFile`; keep the existing stale-file cleanup at start.
 

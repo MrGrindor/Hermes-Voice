@@ -12,6 +12,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -25,6 +26,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -38,6 +41,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -56,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -94,6 +99,9 @@ class SettingsActivity : ComponentActivity() {
                             Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")),
                         )
                     },
+                    onOpenAccessibilitySettings = {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
                 )
             }
         }
@@ -109,6 +117,9 @@ private val ConnectedGreen = Color(0xFF7BE09C)
 private val WarningAmber = Color(0xFFFFB74D)
 
 private const val NO_BROWSER_MESSAGE = "No browser app found to open sign-in"
+
+/** Shown when the system Accessibility settings cannot be opened from here. */
+private const val ACCESSIBILITY_SETTINGS_HINT = "Open Settings → Accessibility → Hermes Voice screen access"
 
 private enum class StatusKind { Success, Neutral, Error }
 
@@ -135,6 +146,7 @@ private fun SettingsScreen(
     onClose: () -> Unit,
     onOpenAppPermissions: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val authState by NativeAuthFlow.state.collectAsStateWithLifecycle()
@@ -142,9 +154,21 @@ private fun SettingsScreen(
     var baseUrlInput by remember { mutableStateOf(settingsStore.baseUrl) }
     var speakReplies by remember { mutableStateOf(settingsStore.speakReplies) }
     var autoListen by remember { mutableStateOf(settingsStore.autoListen) }
+    var continuousConversation by remember { mutableStateOf(settingsStore.continuousConversation) }
+    var screenContext by remember { mutableStateOf(settingsStore.screenContext) }
 
     var isConnected by remember { mutableStateOf(settingsStore.hasAuth) }
     var accountLabel by remember { mutableStateOf(settingsStore.accountLabel) }
+
+    var agentProfile by remember { mutableStateOf(settingsStore.agentProfile) }
+    /** The server's agents; null until they were loaded. */
+    var agents by remember { mutableStateOf<List<AgentProfile>?>(null) }
+    var agentsLoading by remember { mutableStateOf(false) }
+    /** Why there is no (current) list: the load failed, or there is no sign-in. */
+    var agentsMessage by remember { mutableStateOf<String?>(null) }
+    /** Bumped to load the agents (again). */
+    var agentsRequest by remember { mutableIntStateOf(0) }
+    var choosingAgent by remember { mutableStateOf(false) }
 
     var testing by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<StatusMessage?>(null) }
@@ -154,6 +178,20 @@ private fun SettingsScreen(
 
     // The switch only ever shows what the service reports, never what was asked of it.
     val carMicOn by CarMicService.activeState.collectAsStateWithLifecycle()
+
+    // On screen the wake word is on when the user wants it and the service reports that it runs.
+    val wakeWordActive by WakeWordService.activeState.collectAsStateWithLifecycle()
+    var wakeWordWanted by remember { mutableStateOf(settingsStore.wakeWordEnabled) }
+    val wakeWordOn = wakeWordWanted && wakeWordActive
+    val wakeWordStore = remember { WakeWordStore(appContext) }
+    var wakeWordTrained by remember { mutableStateOf(wakeWordStore.hasTemplates()) }
+    var training by remember { mutableStateOf<WakeWordTraining?>(null) }
+    /** What the user tapped before the microphone permission was asked for. */
+    var afterWakePermission by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    // The screen access row shows what the accessibility service reports, so it updates when the
+    // user returns from the system Accessibility settings.
+    val screenAccessActive by HermesScreenService.activeState.collectAsStateWithLifecycle()
 
     var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(appContext)) }
 
@@ -167,6 +205,7 @@ private fun SettingsScreen(
     fun syncConnectionState() {
         isConnected = settingsStore.hasAuth
         accountLabel = settingsStore.accountLabel
+        agentProfile = settingsStore.agentProfile
     }
 
     // The microphone foreground service may only be started from here (app in the foreground).
@@ -182,9 +221,104 @@ private fun SettingsScreen(
         if (granted) startCarMic()
     }
 
+    fun setWakeWordWanted(want: Boolean) {
+        settingsStore.wakeWordEnabled = want
+        wakeWordWanted = want
+    }
+
+    // Like the Car mic service, this one may only be started from here.
+    fun startWakeWord() {
+        val started = WakeWordService.start(appContext)
+        setWakeWordWanted(started)
+        if (!started) showStatus("Could not turn on Wake word", StatusKind.Error)
+    }
+
+    val wakePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val action = afterWakePermission
+        afterWakePermission = null
+        if (granted) action?.invoke()
+    }
+
+    fun withMicPermission(action: () -> Unit) {
+        if (appContext.hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            action()
+        } else {
+            afterWakePermission = action
+            wakePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    fun onWakeWordToggled(want: Boolean) {
+        if (!want) {
+            setWakeWordWanted(false)
+            WakeWordService.stop(appContext)
+            return
+        }
+        withMicPermission {
+            wakeWordTrained = wakeWordStore.hasTemplates()
+            if (wakeWordTrained) startWakeWord() else training = WakeWordTraining.TurnOnAfterwards
+        }
+    }
+
+    /** Writes the switch at once, like the others; turning it off also drops the snapshot. */
+    fun onScreenContextToggled(want: Boolean) {
+        screenContext = want
+        settingsStore.screenContext = want
+        if (!want) ScreenContext.clear()
+    }
+
+    fun openAccessibilitySettings() {
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+        if (intent.resolveActivity(appContext.packageManager) == null) {
+            showStatus(ACCESSIBILITY_SETTINGS_HINT, StatusKind.Error)
+            return
+        }
+        try {
+            onOpenAccessibilitySettings()
+        } catch (_: ActivityNotFoundException) {
+            showStatus(ACCESSIBILITY_SETTINGS_HINT, StatusKind.Error)
+        }
+    }
+
+    fun onWakeWordTrained() {
+        val turnOn = training == WakeWordTraining.TurnOnAfterwards || wakeWordOn
+        training = null
+        wakeWordTrained = true
+        showStatus("Wake word ready", StatusKind.Success)
+        if (turnOn) startWakeWord()
+    }
+
     LaunchedEffect(resumeSeq) {
         syncConnectionState()
         canDrawOverlays = Settings.canDrawOverlays(appContext)
+    }
+
+    // A newer load cancels the one before it, which then leaves the state alone.
+    val connectedKey = isConnected
+    LaunchedEffect(connectedKey, resumeSeq, agentsRequest) {
+        // The sign-in may have changed elsewhere since the composition that started this effect.
+        syncConnectionState()
+        // Then the changed key starts it again, so loading here as well would only be cut off.
+        if (isConnected != connectedKey) return@LaunchedEffect
+        if (!isConnected) {
+            agents = null
+            agentsLoading = false
+            agentsMessage = "Connect to the server to see its agents"
+            return@LaunchedEffect
+        }
+        agentsLoading = true
+        agentsMessage = null
+        try {
+            agents = hermesClient.listProfiles()
+        } catch (e: Exception) {
+            rethrowIfCancelled(e)
+            agentsMessage = e.message ?: "Could not load the agents"
+            // The server may have ended the sign-in.
+            syncConnectionState()
+        }
+        agentsLoading = false
     }
 
     LaunchedEffect(authState) {
@@ -199,7 +333,7 @@ private fun SettingsScreen(
                 NativeAuthFlow.reset()
             }
             is AuthFlowState.Failed -> {
-                Log.i(LOG_TAG, "Settings: auth state -> Failed (${state.message})")
+                Log.i(LOG_TAG, "Settings: auth state -> Failed")
                 syncConnectionState()
                 showStatus(state.message, StatusKind.Error)
                 NativeAuthFlow.reset()
@@ -229,6 +363,8 @@ private fun SettingsScreen(
             settingsStore.changeServer(normalized)
             settingsStore.speakReplies = speakReplies
             settingsStore.autoListen = autoListen
+            settingsStore.continuousConversation = continuousConversation
+            settingsStore.screenContext = screenContext
             baseUrlInput = normalized
             syncConnectionState()
             onSaved()
@@ -260,7 +396,7 @@ private fun SettingsScreen(
             NativeAuthFlow.cancel(appContext)
             showStatus(NO_BROWSER_MESSAGE, StatusKind.Error)
         } catch (e: SecurityException) {
-            Log.w(LOG_TAG, "Settings: browser refused to open: ${e.message}")
+            Log.w(LOG_TAG, "Settings: browser refused to open: ${e.javaClass.simpleName}")
             NativeAuthFlow.cancel(appContext)
             showStatus("Could not open the browser for sign-in", StatusKind.Error)
         }
@@ -308,6 +444,24 @@ private fun SettingsScreen(
         persistSettings(requireValidUrl = true, onSaved = ::runConnectionTest)
     }
 
+    fun openAgentPicker() {
+        choosingAgent = true
+        if (agents == null && !agentsLoading) agentsRequest++
+    }
+
+    fun chooseAgent(option: AgentOption) {
+        choosingAgent = false
+        val changed = option.value != settingsStore.agentProfile
+        settingsStore.agentProfile = option.value
+        agentProfile = settingsStore.agentProfile
+        if (changed) {
+            showStatus(
+                "Agent set to ${option.label} — next message starts a new conversation",
+                StatusKind.Neutral,
+            )
+        }
+    }
+
     fun onCarMicToggled(want: Boolean) {
         when {
             !want -> CarMicService.stop(appContext)
@@ -332,6 +486,27 @@ private fun SettingsScreen(
                 change()
             },
             onCancel = { pendingServerChange = null },
+        )
+    }
+
+    if (choosingAgent) {
+        AgentPickerDialog(
+            options = agentOptions(agentProfile, agents.orEmpty()),
+            selected = agentProfile,
+            loading = agentsLoading,
+            message = agentsMessage,
+            canRetry = isConnected,
+            onSelect = ::chooseAgent,
+            onRetry = { agentsRequest++ },
+            onDismiss = { choosingAgent = false },
+        )
+    }
+
+    if (training != null) {
+        WakeWordTrainingDialog(
+            store = wakeWordStore,
+            onTrained = ::onWakeWordTrained,
+            onClose = { training = null },
         )
     }
 
@@ -387,6 +562,11 @@ private fun SettingsScreen(
 
             SignInStatus(authState = authState, status = status)
 
+            AgentSection(
+                label = agentLabel(agentProfile, agents.orEmpty()),
+                onClick = ::openAgentPicker,
+            )
+
             SwitchRow(
                 title = "Speak replies",
                 subtitle = "Read Hermes replies aloud with TTS",
@@ -406,10 +586,39 @@ private fun SettingsScreen(
                 },
             )
             SwitchRow(
+                title = "Conversation mode",
+                subtitle = "Keep listening after each spoken reply — say “stop” or tap Stop to end",
+                checked = continuousConversation,
+                onCheckedChange = {
+                    continuousConversation = it
+                    settingsStore.continuousConversation = it
+                },
+            )
+            SwitchRow(
+                title = "Screen context",
+                subtitle = "Include what's on your screen with each request so Hermes can see what you see — needs screen access",
+                checked = screenContext,
+                onCheckedChange = ::onScreenContextToggled,
+            )
+            ScreenAccessRow(
+                active = screenAccessActive,
+                onClick = ::openAccessibilitySettings,
+            )
+            SwitchRow(
                 title = "Car mic",
                 subtitle = "Let the Hermes car screen listen with this phone's microphone. Turn on before driving — a notification stays until you stop it.",
                 checked = carMicOn,
                 onCheckedChange = ::onCarMicToggled,
+            )
+            SwitchRow(
+                title = "Wake word",
+                subtitle = "Say “Hey Hermes” to open Hermes and listen — keeps the microphone on in the background (a notification stays while it is on)",
+                checked = wakeWordOn,
+                onCheckedChange = ::onWakeWordToggled,
+            )
+            TrainWakeWordRow(
+                trained = wakeWordTrained,
+                onClick = { withMicPermission { training = WakeWordTraining.Only } },
             )
             ClockAppSection(canDrawOverlays = canDrawOverlays, onAllow = ::allowOverlays)
 
@@ -643,6 +852,113 @@ private fun SignInStatus(authState: AuthFlowState, status: StatusMessage?) {
     }
 }
 
+/** Which agent (Hermes profile) answers; opens the picker. */
+@Composable
+private fun AgentSection(label: String, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClickLabel = "Choose the agent", onClick = onClick),
+    ) {
+        Text(
+            text = "Agent",
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onBackground,
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/**
+ * The agents to choose from. Usable and closable whether or not the list could be loaded; [message]
+ * says why not: an error when [canRetry], otherwise just a hint.
+ */
+@Composable
+private fun AgentPickerDialog(
+    options: List<AgentOption>,
+    selected: String,
+    loading: Boolean,
+    message: String?,
+    canRetry: Boolean,
+    onSelect: (AgentOption) -> Unit,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Agent") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Column(modifier = Modifier.selectableGroup()) {
+                    options.forEach { option ->
+                        AgentOptionRow(
+                            option = option,
+                            selected = option.value == selected,
+                            onClick = { onSelect(option) },
+                        )
+                    }
+                }
+                if (loading) {
+                    Text(
+                        text = "Loading agents…",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                } else if (message != null) {
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (canRetry) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                    if (canRetry) {
+                        TextButton(onClick = onRetry) { Text("Retry") }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+}
+
+@Composable
+private fun AgentOptionRow(option: AgentOption, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null)
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = option.label,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (option.caption.isNotEmpty()) {
+                Text(
+                    text = option.caption,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun SwitchRow(
     title: String,
@@ -670,6 +986,30 @@ private fun SwitchRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+        )
+    }
+}
+
+/**
+ * The screen-access status under the Screen context switch: what the accessibility service reports,
+ * and a tap target for the system Accessibility settings.
+ */
+@Composable
+private fun ScreenAccessRow(active: Boolean, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp)
+            .clickable(role = Role.Button, onClick = onClick),
+    ) {
+        Text(
+            text = if (active) {
+                "Screen access: On"
+            } else {
+                "Screen access: Off — tap to open Accessibility settings"
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (active) ConnectedGreen else MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }

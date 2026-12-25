@@ -163,7 +163,9 @@ data class CarUiState(
     - `Recorded(pcm)` → `phase = THINKING`; encode WAV (`WavEncoder.encode(pcm, VoiceRecorder.SAMPLE_RATE)` on `Dispatchers.Default`),
       `val transcript = client.transcribe(wav)`. Blank transcript → IDLE + note `"Didn't catch that — try again."`.
       Else `runAgentTurn(transcript.trim())`.
-  - Catch `CancellationException` → rethrow. Catch other exceptions → phase ERROR with `message ?: "Request failed"`.
+  - Catch `CancellationException` → rethrow. Catch other exceptions → phase ERROR with `carErrorNote(e)` (fixed text:
+    `"Sign in again on your phone"` / `"Request failed (HTTP nnn)"` / `"Request failed"` / `"Can't switch agents on this server"`),
+    never the exception's message.
 - `runAgentTurn(utterance)`:
   - `userText = utterance`; phase THINKING; replyText/actionText/note cleared.
   - `val rawReply = client.runTurn(Prompts.build(utterance))` (default lambdas — ignore deltas/status).

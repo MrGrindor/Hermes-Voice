@@ -68,8 +68,8 @@ class VoiceRecorder(private val context: Context) {
             )
         } catch (_: SecurityException) {
             return RecordingResult.Error("Microphone permission needed")
-        } catch (e: Exception) {
-            return RecordingResult.Error("Could not initialize microphone: ${e.message ?: "error"}")
+        } catch (_: Exception) {
+            return RecordingResult.Error("Could not initialize microphone")
         }
 
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
@@ -95,18 +95,9 @@ class VoiceRecorder(private val context: Context) {
         fun finishOnStopRequest(): RecordingResult {
             flushRemainder()
             return if (totalSamples > 0) {
-                RecordingResult.Recorded(flatten(chunks))
+                RecordingResult.Recorded(PcmTrim.flatten(chunks))
             } else {
                 RecordingResult.NoSpeech
-            }
-        }
-
-        fun stopRecorder() {
-            try {
-                if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    recorder.stop()
-                }
-            } catch (_: Exception) {
             }
         }
 
@@ -127,8 +118,7 @@ class VoiceRecorder(private val context: Context) {
                     chunks.add(frame)
                     totalSamples += frame.size
 
-                    val rms = VoiceEndpointer.computeRms(frame)
-                    onLevel((rms / LEVEL_FULL_SCALE_RMS).toFloat().coerceIn(0f, 1f))
+                    onLevel(levelOf(frame))
 
                     if (stop.isRequested) {
                         return finishOnStopRequest()
@@ -140,7 +130,7 @@ class VoiceRecorder(private val context: Context) {
                             flushRemainder()
                             // DONE is only decided after speech was detected.
                             return RecordingResult.Recorded(
-                                flatten(
+                                PcmTrim.flatten(
                                     PcmTrim.trimFrames(
                                         chunks,
                                         thresholdRms = level.releaseThresholdRms,
@@ -170,7 +160,7 @@ class VoiceRecorder(private val context: Context) {
             return coroutineScope {
                 recorder.startRecording()
                 // A cancelled turn must let go of the microphone even while read() is blocked.
-                val watch = stopOnCancel(::stopRecorder)
+                val watch = stopOnCancel(recorder::stopQuietly)
                 try {
                     readUntilDone()
                 } finally {
@@ -179,22 +169,12 @@ class VoiceRecorder(private val context: Context) {
             }
         } catch (e: Exception) {
             rethrowIfCancelled(e)
-            return RecordingResult.Error("Recording failed: ${e.message ?: "error"}")
+            return RecordingResult.Error("Recording failed")
         } finally {
-            stopRecorder()
+            recorder.stopQuietly()
             recorder.release()
             onLevel(0f)
         }
-    }
-
-    private fun flatten(chunks: List<ShortArray>): ShortArray {
-        val out = ShortArray(chunks.sumOf { it.size })
-        var offset = 0
-        for (chunk in chunks) {
-            chunk.copyInto(out, offset)
-            offset += chunk.size
-        }
-        return out
     }
 
     companion object {
@@ -202,10 +182,25 @@ class VoiceRecorder(private val context: Context) {
         const val CHUNK_SAMPLES = 1600 // 100 ms at 16 kHz
 
         /** Shorter than the class default: the wait after the last word is felt on every turn. */
-        private const val SILENCE_TO_STOP_MS = 750L
+        internal const val SILENCE_TO_STOP_MS = 750L
 
-        /** Process-wide: the phone app and the car screen's fallback share the one microphone. */
-        private val micGate = MicGate()
+        /**
+         * Process-wide: the phone app, its [BargeInRecorder], the [WakeWordService] and the car screen's
+         * fallback share the one microphone.
+         */
+        internal val micGate = MicGate()
         private const val LEVEL_FULL_SCALE_RMS = 5000.0 // RMS shown as a full mic-level bar
+
+        /** The level bar's value (0..1) for [frame]. */
+        internal fun levelOf(frame: ShortArray): Float =
+            (VoiceEndpointer.computeRms(frame) / LEVEL_FULL_SCALE_RMS).toFloat().coerceIn(0f, 1f)
+    }
+}
+
+/** Ends a blocked read as well; safe to call repeatedly, but not after the release. */
+internal fun AudioRecord.stopQuietly() {
+    try {
+        if (recordingState == AudioRecord.RECORDSTATE_RECORDING) stop()
+    } catch (_: Exception) {
     }
 }
