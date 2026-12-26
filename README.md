@@ -9,8 +9,8 @@ An Android voice-assistant app that makes your **Hermes Agent** the phone's **de
 It targets **GrapheneOS** (AOSP, no Google Play Services, no Google STT/TTS): the app is a thin voice client,
 and all intelligence, speech-to-text, text-to-speech and memory stay on your Hermes gateway.
 
-![Hermes Voice assistant card](docs/screenshots/assistant-card.png)
-![Hermes Voice settings](docs/screenshots/settings.png)
+![Hermes Voice assistant card — mic and song-ID buttons, an example reply and a "Timer set · Pasta · 5:00" chip](docs/screenshots/assistant-card.png)
+![Hermes Voice settings — Speak replies, Listen automatically, Conversation mode, Screen context, Car mic, Wake word, Train wake word, Timers in Clock app, Save / New conversation](docs/screenshots/settings.png)
 
 ## What it does
 
@@ -75,6 +75,9 @@ each request — **Settings → Screen context**; details in `docs/SPEC-gemini-v
   agent's `identify_song` tool instead (Genius/Deezer lyric search on the host). The clip goes only to your own
   gateway (which queries Shazam); no new app permissions and no API keys in the app. Needs the `songid` plugin
   enabled on the gateway — see *Host setup (songid)* below.
+- **Car tile (AARE / Gearslip / myCar / Android Auto)**: a Car App Library tile so you can talk to Hermes from
+  the car screen, with the car's own microphone where the host offers it — see **Car (AARE / Gearslip / myCar /
+  Android Auto)** below.
 
 | Action | Example utterance | What happens |
 |---|---|---|
@@ -230,6 +233,18 @@ the car's line starts with `car turn timing:`, `-1` = the stage did not happen):
 
 Starting in **v0.4.0**, Hermes Voice includes a Car App Library templated tile (**Hermes**) so you can talk
 to Hermes from the car screen.
+
+The two screenshots below are from the AARE car screen (AARE's desktop head-unit emulator): left, the Hermes
+tile in *Listening…* with the red **Stop** action while the rail mic is active; right, *Ready* after a spoken
+turn — the **You** row, the **Hermes** reply with its `✓ Timer set · Pasta · 5:00` phone-action line, and
+**Talk**. The bullets below explain how each state is reached.
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/car-listening.png" alt="AARE car screen, Hermes tile in Listening… with the red Stop action and the rail mic active" width="400"></td>
+    <td><img src="docs/screenshots/car-reply.png" alt="AARE car screen, Hermes tile Ready after a spoken turn: You and Hermes rows with the ✓ Timer set · Pasta · 5:00 action line, Talk button" width="400"></td>
+  </tr>
+</table>
 
 - **AARE (v0.4.2, recommended)**: [AARE](https://github.com/prototux/AARE) hosts template apps and serves
   the **car microphone** to any `CarAudioRecord` app, and its **Voice assistant** setting can pick **Hermes**
