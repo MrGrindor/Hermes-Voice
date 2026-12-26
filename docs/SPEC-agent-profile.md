@@ -22,7 +22,7 @@ their turns, from Hermes Voice Settings. Today every turn goes to the gateway's 
   `{"message": "profile_mismatch", "data": {"reason": "profile_mismatch"}}` (canonical gateway) or
   `4064` (legacy sidecar).
 - Verified live: `session.create` with `"profile": "work"` creates the session in the **work**
-  profile's store (`ref.profile_id` = `profiles/<name>`); `prompt.submit` with
+  profile's store (`ref.profile_id` = `<profile-dir>`); `prompt.submit` with
   `"profile": "work"` was answered by work's model (`deepseek…`) and `message.complete` came
   back in the normal shape.
 - **Important:** after the socket is recreated, `session.resume` **without** `"profile"` on a

@@ -415,3 +415,7 @@ export PATH="$JAVA_HOME/bin:$PATH"
   request may already have been sent; asking again may carry it out twice.
 - In-app timers follow the phone's wall clock; changing the phone's time shifts them.
 - Opening an app or the dialer moves the phone away from the assistant card; press Back to return to it.
+
+## License
+
+This project is MIT-licensed — see [LICENSE](LICENSE) for the full text (copyright (c) 2026 Hermes Voice contributors).
