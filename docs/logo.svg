@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0C0E1C"/>
+      <stop offset="1" stop-color="#221546"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.45" r="0.55">
+      <stop offset="0" stop-color="#6D5DF6" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#6D5DF6" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="113.8" fill="url(#bg)"/>
+  <rect width="512" height="512" rx="113.8" fill="url(#glow)"/>
+  <rect x="125.63" y="199.11" width="42.67" height="113.78" rx="21.33" fill="#8B7CF6" transform="rotate(-22 146.96 256.00)"/>
+<rect x="180.15" y="165.93" width="42.67" height="180.15" rx="21.33" fill="#B4C6FF" transform="rotate(-11 201.48 256.00)"/>
+<rect x="234.67" y="128.00" width="42.67" height="256.00" rx="21.33" fill="#FFFFFF" transform="rotate(0 256.00 256.00)"/>
+<rect x="289.19" y="165.93" width="42.67" height="180.15" rx="21.33" fill="#B4C6FF" transform="rotate(11 310.52 256.00)"/>
+<rect x="343.70" y="199.11" width="42.67" height="113.78" rx="21.33" fill="#8B7CF6" transform="rotate(22 365.04 256.00)"/>
+</svg>

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0A0C18"/>
+      <stop offset="1" stop-color="#1B1238"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.22" cy="0.45" r="0.55">
+      <stop offset="0" stop-color="#6D5DF6" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#6D5DF6" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#glow)"/>
+  <g opacity="0.10" stroke="#8B7CF6" stroke-width="2" fill="none">
+    <circle cx="230" cy="320" r="190"/>
+    <circle cx="230" cy="320" r="250"/>
+    <circle cx="230" cy="320" r="310"/>
+  </g>
+  <rect x="95" y="185" width="270" height="270" rx="60" fill="#0C0E1C" stroke="#2E2A55" stroke-width="3"/>
+  <rect x="95" y="185" width="270" height="270" rx="60" fill="url(#glow)"/>
+  <rect x="161.25" y="290.00" width="22.50" height="60.00" rx="11.25" fill="#8B7CF6" transform="rotate(-22 172.50 320.00)"/>
+<rect x="190.00" y="272.50" width="22.50" height="95.00" rx="11.25" fill="#B4C6FF" transform="rotate(-11 201.25 320.00)"/>
+<rect x="218.75" y="252.50" width="22.50" height="135.00" rx="11.25" fill="#FFFFFF" transform="rotate(0 230.00 320.00)"/>
+<rect x="247.50" y="272.50" width="22.50" height="95.00" rx="11.25" fill="#B4C6FF" transform="rotate(11 258.75 320.00)"/>
+<rect x="276.25" y="290.00" width="22.50" height="60.00" rx="11.25" fill="#8B7CF6" transform="rotate(22 287.50 320.00)"/>
+  <text x="430" y="312" font-family="DejaVu Sans, Arial, sans-serif" font-size="92" font-weight="bold" fill="#FFFFFF">Hermes Voice</text>
+  <text x="434" y="372" font-family="DejaVu Sans, Arial, sans-serif" font-size="34" fill="#B4C6FF">Your phone's Hermes assistant</text>
+  <text x="434" y="424" font-family="DejaVu Sans, Arial, sans-serif" font-size="24" fill="#8E93B5">Android &#183; GrapheneOS &#183; private by design</text>
+</svg>

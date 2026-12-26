@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/banner.png" alt="Hermes Voice" width="820">
+</p>
+
 # Hermes Voice
 
 An Android voice-assistant app that makes your **Hermes Agent** the phone's **default digital assistant**.

@@ -5,36 +5,28 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- Microphone capsule inside 66dp safe zone (21..87) -->
+    <!-- Winged waveform: five fanned voice bars (66dp safe zone 21..87) -->
+    <group android:rotation="-22" android:pivotX="31.0" android:pivotY="54">
+        <path
+            android:fillColor="#8B7CF6"
+            android:pathData="M26.50,46.50 a4.50,4.50 0 0 1 9.00,0 v15.00 a4.50,4.50 0 0 1 -9.00,0 z" />
+    </group>
+    <group android:rotation="-11" android:pivotX="42.5" android:pivotY="54">
+        <path
+            android:fillColor="#B4C6FF"
+            android:pathData="M38.00,39.50 a4.50,4.50 0 0 1 9.00,0 v29.00 a4.50,4.50 0 0 1 -9.00,0 z" />
+    </group>
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M54,32c-4.42,0 -8,3.58 -8,8v13c0,4.42 3.58,8 8,8s8,-3.58 8,-8V40C62,35.58 58.42,32 54,32z" />
-
-    <!-- Microphone cradle & stand -->
-    <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M40,52c0,7.73 6.27,14 14,14s14,-6.27 14,-14"
-        android:strokeColor="#FFFFFF"
-        android:strokeLineCap="round"
-        android:strokeWidth="3.5" />
-    <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M54,66v9M46,75h16"
-        android:strokeColor="#FFFFFF"
-        android:strokeLineCap="round"
-        android:strokeWidth="3.5" />
-
-    <!-- Sound waves left & right -->
-    <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M33,43c-3,4 -3,12 0,16"
-        android:strokeColor="#7C9EFF"
-        android:strokeLineCap="round"
-        android:strokeWidth="3" />
-    <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M75,43c3,4 3,12 0,16"
-        android:strokeColor="#7C9EFF"
-        android:strokeLineCap="round"
-        android:strokeWidth="3" />
+        android:pathData="M49.50,31.50 a4.50,4.50 0 0 1 9.00,0 v45.00 a4.50,4.50 0 0 1 -9.00,0 z" />
+    <group android:rotation="11" android:pivotX="65.5" android:pivotY="54">
+        <path
+            android:fillColor="#B4C6FF"
+            android:pathData="M61.00,39.50 a4.50,4.50 0 0 1 9.00,0 v29.00 a4.50,4.50 0 0 1 -9.00,0 z" />
+    </group>
+    <group android:rotation="22" android:pivotX="77.0" android:pivotY="54">
+        <path
+            android:fillColor="#8B7CF6"
+            android:pathData="M72.50,46.50 a4.50,4.50 0 0 1 9.00,0 v15.00 a4.50,4.50 0 0 1 -9.00,0 z" />
+    </group>
 </vector>
