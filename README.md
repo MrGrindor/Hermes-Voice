@@ -14,7 +14,11 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
 
 ## What it does
 
-**New in 0.5.9**: **Song identification** — "what song is this?" by sound (the music-note button next to the mic, or
+**New in 0.5.10**: reliability and privacy fixes from the 0.5.9 review — long agent turns stay alive (60 s
+inactivity timeout, 10 min cap), song identification no longer pauses music playing on the phone, the first-use
+song button opens song ID instead of voice listening, screen-context captures are throttled before reading and
+settle on the final screen, long streaming replies render incrementally, and song-ID lyrics no longer appear in
+host process arguments. **New in 0.5.9**: **Song identification** — "what song is this?" by sound (the music-note button next to the mic, or
 just say it: the app records a 12 s clip and the gateway's `songid` plugin identifies it with Shazam on the host,
 then shows and speaks title and artist) or by lyrics ("what song has the lyrics …": the agent's `identify_song` tool
 searches Genius/Deezer). Needs the `songid` Hermes plugin enabled on the gateway — see **Host setup (songid)**;
@@ -160,11 +164,11 @@ Without the plugin the app says "Song recognition isn't set up on this server". 
 
 ## Install on GrapheneOS
 
-1. Build or take the signed APK: `dist/hermes-voice-0.5.9.apk` (named `dist/hermes-voice-<version>.apk`; or run
+1. Build or take the signed APK: `dist/hermes-voice-0.5.10.apk` (named `dist/hermes-voice-<version>.apk`; or run
    `./gradlew :app:assembleRelease`).
 2. Install it — either
    ```bash
-   adb install -r dist/hermes-voice-0.5.9.apk
+   adb install -r dist/hermes-voice-0.5.10.apk
    ```
    or copy the APK to the phone and open it (GrapheneOS lets you install sideloaded APKs from Files).
 3. Make it the default assistant: **Settings → Apps → Default apps → Digital assistant app → Hermes Voice**.

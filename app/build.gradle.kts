@@ -24,8 +24,8 @@ android {
         // GrapheneOS supports recent Pixels only; 28 keeps older AOSP phones working too.
         minSdk = 28
         targetSdk = 35
-        versionCode = 24
-        versionName = "0.5.9"
+        versionCode = 25
+        versionName = "0.5.10"
     }
 
     signingConfigs {
