@@ -64,7 +64,8 @@ each request — **Settings → Screen context**; details in `docs/SPEC-gemini-v
 - **Phone actions**: Hermes emits a fenced ```` ```hermes-device ```` JSON block; the app parses and executes it
   natively. A prompt hint in every turn tells the agent which actions exist and to keep replies short.
 - **Song identification** ("what song is this?"): the song button (music-note icon next to the mic) or saying
-  "what song is this?" records a 12 s clip of the music playing around the phone and sends it as a 16 kHz mono WAV to
+  "what song is this?" records a 12 s clip of the music playing (from the phone's own speakers or around it — the app
+  does not pause playback to record) and sends it as a 16 kHz mono WAV to
   the gateway's `songid` Hermes plugin, which identifies it with Shazam **on the host**; the card shows
   "Title — Artist" (plus album/year when known) and speaks it. Asking which song has certain lyrics goes through the
   agent's `identify_song` tool instead (Genius/Deezer lyric search on the host). The clip goes only to your own

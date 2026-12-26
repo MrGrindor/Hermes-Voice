@@ -59,7 +59,7 @@ def register(ctx):
         if not lyrics:
             return json.dumps({"ok": False, "error": "no lyrics"}, ensure_ascii=False)
         try:
-            result = await _api._run_songid(["--lyrics", lyrics])
+            result = await _api._run_songid(["--lyrics-stdin"], stdin_text=lyrics)
         except Exception:
             return json.dumps({"ok": False, "error": "unavailable"}, ensure_ascii=False)
         if not isinstance(result, dict) or result.get("ok") is not True:

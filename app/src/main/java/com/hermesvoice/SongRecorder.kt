@@ -3,6 +3,7 @@ package com.hermesvoice
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
@@ -11,20 +12,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Records a short clip of whatever is playing around the phone (music) for the gateway's
- * Shazam-based song identification. Modelled on [VoiceRecorder], but there is no VAD and no
- * trimming — the music itself is the signal — and the voice-cleaning audio effects are left off,
- * so the clip stays as close to the original sound as the microphone allows.
+ * Records a short clip of whatever is playing (music) for the gateway's Shazam-based song
+ * identification. Modelled on [VoiceRecorder], but there is no VAD and no trimming — the music
+ * itself is the signal — and the voice-cleaning audio effects are left off, so the clip stays as
+ * close to the original sound as the microphone allows.
+ *
+ * Unlike the voice recorders, no audio focus is requested: asking for exclusive focus would pause
+ * music that plays on this very phone, and that is exactly what song identification is for. An
+ * active phone call still ends the capture (see [isCallMode]).
  */
 class SongRecorder(private val context: Context) {
 
     /**
      * Captures until [stop] is requested (keeping what was captured) or [MAX_SECONDS] is reached.
-     * [onLevel] gets the microphone level per chunk. Losing audio focus (e.g. to a phone call)
-     * ends the capture as [RecordingResult.Cancelled].
+     * [onLevel] gets the microphone level per chunk. An active phone call ends the capture as
+     * [RecordingResult.Cancelled].
      */
     suspend fun record(
         stop: StopToken,
@@ -32,23 +36,16 @@ class SongRecorder(private val context: Context) {
     ): RecordingResult = withContext(Dispatchers.IO) {
         VoiceRecorder.micGate.hold(busy = { RecordingResult.Error("Microphone is still busy — try again") }) {
             if (stop.isRequested) return@hold RecordingResult.Cancelled
-            val focus = FocusHold.forRecording(context)
-            val focusLost = AtomicBoolean(false)
-            try {
-                focus.acquire(onLost = { focusLost.set(true) })
-                capture(stop, focusLost, onLevel)
-            } finally {
-                focus.release()
-            }
+            capture(stop, onLevel)
         }
     }
 
     @SuppressLint("MissingPermission")
     private suspend fun capture(
         stop: StopToken,
-        focusLost: AtomicBoolean,
         onLevel: (Float) -> Unit,
     ): RecordingResult {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val minBuf = AudioRecord.getMinBufferSize(
             VoiceRecorder.SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -85,7 +82,7 @@ class SongRecorder(private val context: Context) {
         suspend fun CoroutineScope.readUntilDone(): RecordingResult {
             while (isActive && totalSamples < MAX_SAMPLES) {
                 val read = recorder.read(readBuf, 0, CHUNK_SAMPLES)
-                if (focusLost.get()) return RecordingResult.Cancelled
+                if (audioManager != null && isCallMode(audioManager.mode)) return RecordingResult.Cancelled
                 if (read < 0) {
                     return RecordingResult.Error("Microphone read failed ($read)")
                 }
@@ -167,6 +164,10 @@ class SongRecorder(private val context: Context) {
 
         private val MAX_SAMPLES = MAX_SECONDS * VoiceRecorder.SAMPLE_RATE
         private val MIN_SAMPLES = MIN_SECONDS * VoiceRecorder.SAMPLE_RATE
+
+        /** Whether the phone is in a call, which ends a song capture (the mic would hear the call). */
+        fun isCallMode(mode: Int): Boolean =
+            mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
     }
 }
 

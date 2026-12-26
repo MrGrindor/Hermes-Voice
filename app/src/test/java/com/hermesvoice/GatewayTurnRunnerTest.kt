@@ -215,6 +215,67 @@ class GatewayTurnRunnerTest {
     }
 
     @Test
+    fun aSilentTurnTimesOutOnIdleAndInterrupts() {
+        val gateway = FakeGateway { method, req ->
+            if (method != "prompt.submit") return@FakeGateway false
+            result(req, """{"admission_id":"mine","status":"started","execution_generation":4}""")
+            true
+        }
+        val startedAt = System.currentTimeMillis()
+        assertEquals(
+            "Hermes took too long to answer",
+            failure(gateway, GatewayTimeouts(turnIdleMs = 100L, turnMs = 10_000L, stopMs = 100L)),
+        )
+        assertTrue("failed on idle, not on the 10 s cap", System.currentTimeMillis() - startedAt < 5_000)
+        assertEquals(4, gateway.paramsOf("session.interrupt").getInt("execution_generation"))
+        assertTrue(gateway.cancelled)
+    }
+
+    @Test
+    fun turnEventsKeepTheTurnAliveLongerThanTheIdleTimeout() {
+        val gateway = FakeGateway { method, req ->
+            if (method != "prompt.submit") return@FakeGateway false
+            result(req, queued)
+            Thread {
+                val start = System.currentTimeMillis()
+                while (System.currentTimeMillis() - start < 600) {
+                    event("message.delta", """{"text":"x"}""", "mine", 2)
+                    event("tool.start", "{}", "mine", 2)
+                    Thread.sleep(50)
+                }
+                event("message.complete", """{"text":"done","outcome":"completed","status":"complete"}""", "mine", 2)
+            }.apply { isDaemon = true }.start()
+            true
+        }
+        val startedAt = System.currentTimeMillis()
+        val reply = runBlocking { run(gateway, GatewayTimeouts(turnIdleMs = 150L, turnMs = 5_000L, stopMs = 100L)) }
+        assertEquals("done", reply)
+        assertTrue("the turn lived on activity alone", System.currentTimeMillis() - startedAt >= 600)
+        assertTrue(gateway.closed)
+        assertFalse(gateway.cancelled)
+    }
+
+    @Test
+    fun theOverallCapStillFailsATurnThatNeverStops() {
+        val gateway = FakeGateway { method, req ->
+            if (method != "prompt.submit") return@FakeGateway false
+            result(req, queued)
+            Thread {
+                repeat(60) { // 3 s of events, long past the 300 ms cap
+                    event("tool.start", "{}", "mine", 2)
+                    Thread.sleep(50)
+                }
+            }.apply { isDaemon = true }.start()
+            true
+        }
+        assertEquals(
+            "Hermes took too long to answer",
+            failure(gateway, GatewayTimeouts(turnIdleMs = 10_000L, turnMs = 300L, stopMs = 100L)),
+        )
+        assertTrue(gateway.cancelled)
+    }
+
+    @Test
     fun rejectedPromptIsNotInterrupted() {
         val gateway = FakeGateway { method, req ->
             if (method != "prompt.submit") return@FakeGateway false

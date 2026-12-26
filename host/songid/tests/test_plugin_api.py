@@ -64,9 +64,11 @@ class PluginApiTest(unittest.TestCase):
 
     def fake_runner(self, result=None, exc=None):
         calls = []
+        self.stdin_calls = []
 
-        async def fake(args):
+        async def fake(args, stdin_text=None):
             calls.append(list(args))
+            self.stdin_calls.append(stdin_text)
             if exc is not None:
                 raise exc
             return result
@@ -81,7 +83,10 @@ class PluginApiTest(unittest.TestCase):
         r = self.client.post("/identify", json={"lyrics": "at first I was afraid"})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json(), OK_LYRICS)
-        self.assertEqual(calls, [["--lyrics", "at first I was afraid"]])
+        # The words go via stdin, never into the child's argv.
+        self.assertEqual(calls, [["--lyrics-stdin"]])
+        self.assertEqual(self.stdin_calls, ["at first I was afraid"])
+        self.assertNotIn("at first I was afraid", json.dumps(calls))
 
     def test_lyrics_no_match_passes_through(self):
         self.fake_runner(result=NO_MATCH)
@@ -101,8 +106,9 @@ class PluginApiTest(unittest.TestCase):
         data_url = "data:audio/wav;base64," + base64.b64encode(raw).decode()
         seen = {}
 
-        async def fake(args):
+        async def fake(args, stdin_text=None):
             seen["args"] = list(args)
+            seen["stdin"] = stdin_text
             seen["exists_during_run"] = os.path.exists(args[1])
             return OK_AUDIO
 
@@ -111,6 +117,7 @@ class PluginApiTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json(), OK_AUDIO)
         self.assertEqual(seen["args"][0], "--audio")
+        self.assertIsNone(seen["stdin"])
         self.assertTrue(seen["exists_during_run"])
         self.assertFalse(os.path.exists(seen["args"][1]), "temp wav must be unlinked after the run")
 
@@ -119,7 +126,7 @@ class PluginApiTest(unittest.TestCase):
         data_url = "data:audio/wav;base64," + base64.b64encode(raw).decode()
         seen = {}
 
-        async def fake(args):
+        async def fake(args, stdin_text=None):
             seen["path"] = args[1]
             raise RuntimeError("boom")
 
@@ -239,9 +246,11 @@ class IdentifySongToolTest(unittest.TestCase):
 
     def fake_runner(self, result=None, exc=None):
         calls = []
+        self.stdin_calls = []
 
-        async def fake(args):
+        async def fake(args, stdin_text=None):
             calls.append(list(args))
+            self.stdin_calls.append(stdin_text)
             if exc is not None:
                 raise exc
             return result
@@ -268,13 +277,16 @@ class IdentifySongToolTest(unittest.TestCase):
         calls = self.fake_runner(result=OK_LYRICS)
         out = asyncio.run(reg["handler"]({"lyrics": "at first I was afraid, I was petrified"}))
         self.assertEqual(json.loads(out), OK_LYRICS)
-        self.assertEqual(calls, [["--lyrics", "at first I was afraid, I was petrified"]])
+        self.assertEqual(calls, [["--lyrics-stdin"]])
+        self.assertEqual(self.stdin_calls, ["at first I was afraid, I was petrified"])
+        self.assertNotIn("petrified", json.dumps(calls))
 
     def test_handler_clamps_to_500_chars(self):
         reg = self.register()
         calls = self.fake_runner(result=OK_LYRICS)
         asyncio.run(reg["handler"]({"lyrics": "a" * 600}))
-        self.assertEqual(len(calls[0][1]), 500)
+        self.assertEqual(calls, [["--lyrics-stdin"]])
+        self.assertEqual(len(self.stdin_calls[0]), 500)
 
     def test_handler_empty_lyrics(self):
         reg = self.register()

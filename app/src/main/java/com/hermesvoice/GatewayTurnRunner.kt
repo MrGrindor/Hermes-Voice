@@ -52,7 +52,10 @@ private class TurnSession(private val store: SessionIdStore, private val onSaved
 internal class GatewayTimeouts(
     val readyMs: Long = 15_000L,
     val rpcMs: Long = 15_000L,
-    val turnMs: Long = 120_000L,
+    /** Overall cap for one turn from `prompt.submit`; the idle timeout below usually fires first. */
+    val turnMs: Long = 600_000L,
+    /** No event of our turn for this long fails it, even while it is still streaming or tool-calling. */
+    val turnIdleMs: Long = 60_000L,
     /** Bounds each step of stopping an abandoned turn, which the caller has to wait for. */
     val stopMs: Long = 2_000L,
     /** How long a prepared socket may take to show that it is still alive. */
@@ -236,7 +239,7 @@ internal class GatewayTurnRunner(
                             if (!isInvalidParams(response)) sendVoiceTurn = false
                         }
                         acceptSubmission(turn, response, profile)
-                        turn.awaitReply()
+                        awaitReplyWithinIdleTimeout(turn)
                     } ?: throw HermesException("Hermes took too long to answer")
                     completed = true
                     if (reply.isBlank()) {
@@ -263,6 +266,19 @@ internal class GatewayTurnRunner(
             if (prepared != null && prepared !== adopted) {
                 prepared.close()
             }
+        }
+    }
+
+    /**
+     * Waits for the turn's reply while it keeps making progress: every event of our turn restarts
+     * the [GatewayTimeouts.turnIdleMs] wait, and silence for that long fails the turn with the usual
+     * message. The overall [GatewayTimeouts.turnMs] cap stays with the caller's timeout.
+     */
+    private suspend fun awaitReplyWithinIdleTimeout(turn: GatewayTurn): String {
+        while (true) {
+            val wait = withTimeoutOrNull(timeouts.turnIdleMs) { turn.awaitReplyOrActivity() }
+                ?: throw HermesException("Hermes took too long to answer")
+            if (wait is TurnWait.ReplyReady) return turn.awaitReply()
         }
     }
 

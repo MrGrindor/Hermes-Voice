@@ -123,9 +123,12 @@ internal object ActivityLaunch {
     private fun postTapToRun(context: Context, intent: Intent, text: String): Boolean {
         ensureChannel(context)
         if (!Reminders.notificationsAllowed(context) || !context.isChannelEnabled(CHANNEL_ID)) return false
+        // One counter for both the PendingIntent requestCode and the tag: two actions whose
+        // texts collide in hashCode() must not share a PendingIntent.
+        val n = notificationCounter.incrementAndGet()
         val tap = PendingIntent.getActivity(
             context,
-            text.hashCode(),
+            n,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -145,7 +148,7 @@ internal object ActivityLaunch {
             .setPublicVersion(builder("Tap to finish a phone action").build())
             .build()
         return try {
-            val tag = NOTIFICATION_TAG_PREFIX + notificationCounter.incrementAndGet()
+            val tag = NOTIFICATION_TAG_PREFIX + n
             NotificationManagerCompat.from(context).notify(tag, NOTIFICATION_ID, notification)
             true
         } catch (e: RuntimeException) {

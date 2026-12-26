@@ -99,6 +99,9 @@ fun HermesTheme(content: @Composable () -> Unit) {
     )
 }
 
+/** What a pending RECORD_AUDIO request does once it is answered. */
+private enum class PendingMicAction { Listen, IdentifySong }
+
 class MainActivity : ComponentActivity() {
     private val viewModel: VoiceViewModel by viewModels()
     private val launchedFromAssistState = mutableStateOf(false)
@@ -171,12 +174,20 @@ class MainActivity : ComponentActivity() {
             action()
         }
 
+        // What the RECORD_AUDIO request is for, so the song button does not start a voice turn.
+        var pendingMicAction by remember { mutableStateOf<PendingMicAction?>(null) }
+
         val micPermissionLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestPermission(),
         ) { granted ->
+            val action = pendingMicAction
+            pendingMicAction = null
             if (granted) {
                 viewModel.onMicPermissionGranted()
-                viewModel.startListening()
+                when (action) {
+                    PendingMicAction.IdentifySong -> viewModel.identifySongNow()
+                    else -> viewModel.startListening()
+                }
             } else {
                 viewModel.onMicPermissionDenied()
             }
@@ -193,6 +204,7 @@ class MainActivity : ComponentActivity() {
             if (hasMicPermission()) {
                 viewModel.startListening()
             } else {
+                pendingMicAction = PendingMicAction.Listen
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
@@ -264,6 +276,7 @@ class MainActivity : ComponentActivity() {
                     viewModel.onMicPermissionGranted()
                     viewModel.onMicTapped()
                 } else {
+                    pendingMicAction = PendingMicAction.Listen
                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             },
@@ -272,6 +285,7 @@ class MainActivity : ComponentActivity() {
                     viewModel.onMicPermissionGranted()
                     viewModel.identifySongNow()
                 } else {
+                    pendingMicAction = PendingMicAction.IdentifySong
                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             },

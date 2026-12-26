@@ -42,8 +42,11 @@ def songid_available() -> bool:
     return os.path.exists(py) and os.path.exists(script)
 
 
-async def _run_songid(args: list[str]) -> dict:
+async def _run_songid(args: list[str], stdin_text: Optional[str] = None) -> dict:
     """Run songid.py in the songid venv; return the parsed last stdout line (a dict).
+
+    [stdin_text], when given, is piped to the child's stdin so the text (lyrics) never
+    appears in the child's argv (`ps`, /proc/<pid>/cmdline).
 
     Raises on timeout, non-zero exit, unparsable output or a non-dict result.
     """
@@ -51,6 +54,7 @@ async def _run_songid(args: list[str]) -> dict:
     proc = await asyncio.to_thread(
         subprocess.run,
         [py, script, *args, "--json"],
+        input=stdin_text,
         capture_output=True,
         text=True,
         timeout=RUN_TIMEOUT,
@@ -104,7 +108,7 @@ async def identify(req: IdentifyRequest):
             text = req.lyrics.strip()
             if len(text) > MAX_LYRICS_CHARS:
                 raise HTTPException(400, "Invalid song identification request")
-            result = await _run_songid(["--lyrics", text])
+            result = await _run_songid(["--lyrics-stdin"], stdin_text=text)
         else:
             data_url = req.data_url.strip()
             if not data_url.startswith("data:") or ";base64," not in data_url:

@@ -261,7 +261,8 @@ Two flows, both ending on the gateway host through the `songid` Hermes plugin (`
   `song id: listen=…ms identify=…ms source=… bytes=…`.
 - **By lyrics** — a normal voice/typed turn asking which song has certain lyrics; the phone-context prompt names the
   agent tool `identify_song` (plugin toolset `songid`, one required string arg `lyrics` ≤ 500 chars), which runs
-  `songid.py --lyrics …` on the host (Genius `search/multi` lyric hits, Deezer search fallback) and the agent answers
+  `songid.py --lyrics-stdin …` on the host — the words go to the child's stdin, never its argv — (Genius
+  `search/multi` lyric hits, Deezer search fallback) and the agent answers
   from its result.
 
 **Visualizer meter** (`SongLevelMeter` in `SongRecorder.kt`; display only, the clip is untouched): each 100 ms frame
@@ -454,7 +455,9 @@ Used by **Test connection**, and as the small request that warms up DNS/TCP/TLS 
      `result`/`error` (e.g. `approval`, `clarify`, `sudo`, `device.exec`). Always answer immediately with a
      JSON-RPC error so the agent fails fast instead of waiting (exactly these three fields, no `method` field):
      `{"jsonrpc":"2.0","id":<their id>,"error":{"code":-32601,"message":"not supported by hermes-voice"}}`.
-   - Turn timeout: 120 s from `prompt.submit` → fail with "Hermes took too long to answer".
+   - Turn timeout: no event of our turn for 60 s → fail with "Hermes took too long to answer" (each accepted
+     `message.*`/`tool.*`/`run.*` event of our turn restarts that idle wait); overall cap 10 min from
+     `prompt.submit` → same failure.
    - **Stopping**: closing the socket does not stop a turn. When the user cancels or the turn times out, first
      send `session.interrupt` `{"session_id","execution_generation"}` (the generation from our events or the
      submit response), or, when our prompt is still queued and has no generation,

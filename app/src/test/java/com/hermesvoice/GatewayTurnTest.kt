@@ -4,6 +4,8 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class GatewayTurnTest {
@@ -146,6 +148,48 @@ class GatewayTurnTest {
         assertEquals("answer", turn.awaitReply())
         val kept = text.toString().trimEnd(',').split(',').map { it.toInt() }
         assertEquals((51 until GatewayTurn.MAX_HELD_EVENTS + 50).toList(), kept)
+    }
+
+    @Test
+    fun activityIsSignalledPerAcceptedEventAndTheReplyEndsIt() = runBlocking {
+        val turn = GatewayTurn(StreamedText()) {}
+        turn.submitting("s1")
+        turn.admitted(JSONObject()) // the admission itself is activity
+        assertEquals(TurnWait.Activity, turn.awaitReplyOrActivity())
+        turn.onEvent(params("message.delta", """{"text":"hi"}"""))
+        assertEquals(TurnWait.Activity, turn.awaitReplyOrActivity())
+        turn.onEvent(params("message.complete", """{"text":"answer"}"""))
+        while (turn.awaitReplyOrActivity() is TurnWait.Activity) { /* drain the conflated signal */ }
+        assertEquals("answer", turn.awaitReply())
+    }
+
+    @Test
+    fun aFailedReplyFailsTheWaitToo() = runBlocking {
+        val turn = GatewayTurn(StreamedText()) {}
+        turn.submitting("s1")
+        turn.admitted(JSONObject())
+        turn.onEvent(params("run.failed", "{}"))
+        try {
+            while (turn.awaitReplyOrActivity() is TurnWait.Activity) { /* drain the conflated signal */ }
+            turn.awaitReply()
+            fail("expected the run.failed failure")
+        } catch (e: HermesException) {
+            assertEquals("Run failed", e.message)
+        }
+    }
+
+    @Test
+    fun eventsOfOtherTurnsDoNotSignalActivity() = runBlocking {
+        val turn = GatewayTurn(StreamedText()) {}
+        turn.submitting("s1")
+        turn.admitted(JSONObject("""{"admission_id":"mine"}"""))
+        assertEquals(TurnWait.Activity, turn.awaitReplyOrActivity()) // the admission
+        turn.onEvent(params("message.delta", """{"text":"old"}""").put("admission_id", "other"))
+        turn.onEvent(params("tool.start", "{}").put("session_id", "s2"))
+        turn.onEvent(params("message.complete", """{"text":"answer"}""").put("admission_id", "mine"))
+        while (turn.awaitReplyOrActivity() is TurnWait.Activity) { /* only our events count */ }
+        assertEquals("answer", turn.awaitReply())
+        assertTrue(turn.isFinished)
     }
 
     @Test

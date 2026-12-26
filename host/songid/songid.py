@@ -2,8 +2,11 @@
 """songid - identify a song from a short audio clip (Shazam) or from lyric words (Genius/Deezer).
 
 Usage:
-    songid.py --audio FILE --json      # WAV / OGG / MP3 / ... clip
-    songid.py --lyrics TEXT --json     # lyric words
+    songid.py --audio FILE --json        # WAV / OGG / MP3 / ... clip
+    songid.py --lyrics TEXT --json       # lyric words on the command line (manual use)
+    songid.py --lyrics-stdin --json      # lyric words on stdin, so they never appear in argv
+
+Exactly one of --audio / --lyrics / --lyrics-stdin must be given.
 
 stdout is always exactly one JSON object on the last line:
     hit:     {"ok": true, "match": {"title": ..., "artist": ..., "album": ..., "year": ..., "source": ...}}
@@ -223,12 +226,22 @@ def main(argv=None):
     )
     parser.add_argument("--audio", metavar="FILE", help="audio clip file (WAV/OGG/MP3/...)")
     parser.add_argument("--lyrics", metavar="TEXT", help="lyric words")
+    parser.add_argument(
+        "--lyrics-stdin",
+        action="store_true",
+        help="read the lyric words from stdin instead (keeps them out of the process command line)",
+    )
     parser.add_argument("--json", action="store_true", help="accepted; stdout is always one JSON object")
     args = parser.parse_args(argv)
-    if (args.audio is None) == (args.lyrics is None):  # both or neither
+    sources = ((1 if args.audio is not None else 0) + (1 if args.lyrics is not None else 0) +
+               (1 if args.lyrics_stdin else 0))
+    if sources != 1:  # exactly one of the three
         result = {"ok": False, "error": "bad arguments"}
     elif args.audio is not None:
         result = run_audio(args.audio)
+    elif args.lyrics_stdin:
+        text = sys.stdin.read()
+        result = run_lyrics(text) if text.strip() else {"ok": False, "error": "bad arguments"}
     else:
         result = run_lyrics(args.lyrics)
     print(json.dumps(result, ensure_ascii=False))

@@ -140,6 +140,15 @@ internal class HermesFenceScanner {
         state = State.Text
     }
 
+    /**
+     * What [finish] would emit right now, without changing any state: the held characters, or null
+     * when [hideOpening] would drop them. With [hideOpening] set, only Text is ever returned.
+     */
+    fun pendingFinish(hideOpening: Boolean = false): String? {
+        val opening = state == State.OpeningRun || state == State.OpeningInfo
+        return if (opening && hideOpening) null else held.toString()
+    }
+
     private fun release(part: ReplyPart, emit: (ReplyPart, Char) -> Unit) {
         for (ch in held) emit(part, ch)
         held.setLength(0)
@@ -195,25 +204,44 @@ internal object HermesDeviceBlocks {
         val end = position // less than the source length when an opening was hidden
 
         val text = StringBuilder()
-        var kept = 0
-        for (block in blocks) {
-            val cut = cutRange(source, block, end)
-            if (cut.first > kept) text.append(source, kept, cut.first)
-            kept = maxOf(kept, cut.last + 1)
-        }
-        if (end > kept) text.append(source, kept, end)
+        appendVisibleText(text, source, blocks, end, kept = 0)
         return DeviceBlockSplit(
-            text = text.toString().replace(MULTI_NEWLINES, "\n\n").trim(),
+            text = collapseNewlines(text.toString()).trim(),
             bodies = blocks.map { source.substring(it).replaceFirst(OPENING_FENCE, "").trimEnd('`').trim() },
         )
     }
 
+    /** The `\n{3,} → \n\n` collapsing [split] applies to the whole text. */
+    internal fun collapseNewlines(text: String): String = text.replace(MULTI_NEWLINES, "\n\n")
+
+    /**
+     * Appends the visible text of [source] up to [end] to [out], skipping what [blocks] cover (see
+     * [cutRange]), starting from [kept]; returns the new kept position.
+     */
+    internal fun appendVisibleText(
+        out: StringBuilder,
+        source: CharSequence,
+        blocks: List<IntRange>,
+        end: Int,
+        kept: Int,
+    ): Int {
+        var k = kept
+        for (block in blocks) {
+            if (block.last < k) continue
+            val cut = cutRange(source, block, end)
+            if (cut.first > k) out.append(source, k, cut.first)
+            k = maxOf(k, cut.last + 1)
+        }
+        if (end > k) out.append(source, k, end)
+        return k
+    }
+
     /** What to remove with [block]: its lines when nothing else is on them, or one of two spaces. */
-    private fun cutRange(source: String, block: IntRange, end: Int): IntRange {
+    internal fun cutRange(source: CharSequence, block: IntRange, end: Int): IntRange {
         val lineStart = source.lastIndexOf('\n', block.first - 1) + 1
         var next = block.last + 1
         while (next < end && (source[next] == ' ' || source[next] == '\t')) next++
-        val ownLines = source.substring(lineStart, block.first).isBlank() && (next == end || source[next] == '\n')
+        val ownLines = source.subSequence(lineStart, block.first).isBlank() && (next == end || source[next] == '\n')
         return when {
             ownLines -> lineStart..minOf(next, end - 1)
             next > block.last + 1 && block.first > 0 && source[block.first - 1] == ' ' ->

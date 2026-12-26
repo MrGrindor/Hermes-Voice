@@ -2,9 +2,16 @@
 build/
 app/build/
 local.properties
+keystore/
 keystore.properties
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+.env*
+*.aab
 .idea/
 *.iml
 .DS_Store

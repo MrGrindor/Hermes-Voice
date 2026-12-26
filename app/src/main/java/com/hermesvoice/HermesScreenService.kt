@@ -4,6 +4,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.accessibilityservice.AccessibilityService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
@@ -51,6 +53,8 @@ class HermesScreenService : AccessibilityService() {
     private fun disconnect() {
         val wasActive = _activeState.value
         _activeState.value = false
+        cancelPendingCapture()
+        throttle.reset()
         ScreenContext.clear()
         if (wasActive) Log.i(LOG_TAG, "Screen service: disconnected")
     }
@@ -73,16 +77,55 @@ class HermesScreenService : AccessibilityService() {
         val ownPackage = applicationContext.packageName
         var packageName = event.packageName?.toString()
         if (packageName.isNullOrEmpty()) {
-            packageName = rootInActiveWindow?.packageName?.toString()
+            // Without the event's package there is nothing new to read; the last one stands.
+            packageName = throttle.lastPackage ?: return
         }
-        if (packageName.isNullOrEmpty()) return
         if (packageName == ownPackage || packageName == SYSTEM_UI_PACKAGE) return
 
+        // Throttle before any window or node is read; a throttled event schedules one trailing
+        // capture instead of being dropped, so the snapshot ends up the settled screen.
+        when (throttle.onEvent(packageName, SystemClock.elapsedRealtime())) {
+            ScreenCaptureThrottle.Decision.CaptureNow -> {
+                cancelPendingCapture()
+                capture(event, packageName)
+            }
+            ScreenCaptureThrottle.Decision.ScheduleTrailing -> scheduleTrailingCapture()
+            ScreenCaptureThrottle.Decision.Ignore -> Unit
+        }
+    }
+
+    private fun scheduleTrailingCapture() {
+        if (pendingCapture != null) return // coalesced: one pending capture per burst is enough
+        val runnable = Runnable { runPendingCapture() }
+        pendingCapture = runnable
+        mainHandler.postDelayed(runnable, THROTTLE_MS)
+    }
+
+    private fun cancelPendingCapture() {
+        pendingCapture?.let { mainHandler.removeCallbacks(it) }
+        pendingCapture = null
+        throttle.clearPending()
+    }
+
+    /** The trailing capture: re-checks everything cheap and reads the latest package's screen. */
+    private fun runPendingCapture() {
+        pendingCapture = null
+        val packageName = throttle.takePending() ?: return
+        if (!SettingsStore(this).screenContext) return
+        // Must not read while our own UI is in front.
+        if (AppVisibility.visible) return
+        if (packageName == applicationContext.packageName || packageName == SYSTEM_UI_PACKAGE) return
+        capture(null, packageName)
+    }
+
+    private fun capture(event: AccessibilityEvent?, packageName: String) {
+        val now = SystemClock.elapsedRealtime()
         val windowList = windows.orEmpty()
         // The window the event came from: IME/system/overlay windows are never read.
-        val eventWindow = windowList.firstOrNull { it.id == event.windowId }
-        if (eventWindow != null && eventWindow.type in EXCLUDED_WINDOW_TYPES) return
-
+        if (event != null) {
+            val eventWindow = windowList.firstOrNull { it.id == event.windowId }
+            if (eventWindow != null && eventWindow.type in EXCLUDED_WINDOW_TYPES) return
+        }
         val activeRoot = rootInActiveWindow
         val root: AccessibilityNodeInfo = when {
             activeRoot?.packageName?.toString() == packageName -> activeRoot
@@ -90,14 +133,6 @@ class HermesScreenService : AccessibilityService() {
                 it.type !in EXCLUDED_WINDOW_TYPES && it.root?.packageName?.toString() == packageName
             }?.root ?: return
         }
-
-        // Throttle: at most one extraction per package per 250 ms, but always the first one after
-        // the package changed.
-        val now = SystemClock.elapsedRealtime()
-        val lastPackage = lastExtractPackage
-        if (packageName == lastPackage && now - lastExtractAtMs < THROTTLE_MS) return
-        lastExtractPackage = packageName
-        lastExtractAtMs = now
 
         val rawLines = collectText(root)
         val lines = ScreenText.normalize(rawLines)
@@ -109,6 +144,7 @@ class HermesScreenService : AccessibilityService() {
                 capturedAtRealtimeMs = now,
             )
         )
+        throttle.onCaptured(packageName, now)
     }
 
     /**
@@ -166,11 +202,9 @@ class HermesScreenService : AccessibilityService() {
         }
     }
 
-    @Volatile
-    private var lastExtractPackage: String? = null
-
-    @Volatile
-    private var lastExtractAtMs: Long = 0L
+    private val throttle = ScreenCaptureThrottle(THROTTLE_MS)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingCapture: Runnable? = null
 
     companion object {
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"

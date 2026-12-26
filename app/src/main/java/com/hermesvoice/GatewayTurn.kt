@@ -1,12 +1,23 @@
 package com.hermesvoice
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.selects.select
 import org.json.JSONObject
 
 /** How a turn ended: the reply text, or why there is none. */
 internal sealed interface TurnResult {
     data class Reply(val text: String) : TurnResult
     data class Failed(val message: String) : TurnResult
+}
+
+/** What [GatewayTurn.awaitReplyOrActivity] waited for. */
+internal sealed interface TurnWait {
+    /** The reply is ready; [GatewayTurn.awaitReply] returns (or throws) now. */
+    data object ReplyReady : TurnWait
+
+    /** Another event of our turn arrived, so it is still working. */
+    data object Activity : TurnWait
 }
 
 /**
@@ -76,11 +87,22 @@ internal class GatewayTurn(
     private var generation: Long? = null
     private val heldEvents = ArrayDeque<JSONObject>()
     private val reply = CompletableDeferred<String>()
+    /** Signalled for every accepted event of our turn; conflated, so a burst counts as one. */
+    private val activity = Channel<Unit>(Channel.CONFLATED)
 
     val isFinished: Boolean get() = reply.isCompleted
     val isAdmitted: Boolean get() = synchronized(lock) { stage == Stage.Admitted }
 
     suspend fun awaitReply(): String = reply.await()
+
+    /**
+     * Waits for the reply or the next activity of our turn, whichever comes first. The reply itself
+     * stays awaitable through [awaitReply]; a failed reply fails this call (or [awaitReply]) too.
+     */
+    suspend fun awaitReplyOrActivity(): TurnWait = select {
+        activity.onReceive { TurnWait.Activity }
+        reply.onAwait { TurnWait.ReplyReady }
+    }
 
     fun fail(error: Throwable) {
         reply.completeExceptionally(error)
@@ -101,6 +123,7 @@ internal class GatewayTurn(
         stage = Stage.Admitted
         heldEvents.forEach(::handle)
         heldEvents.clear()
+        activity.trySend(Unit)
     }
 
     /** Any `event` notification's params. */
@@ -136,6 +159,7 @@ internal class GatewayTurn(
     private fun handle(params: JSONObject) {
         val payload = params.optJSONObject("payload") ?: JSONObject()
         if (!isOurs(params, payload)) return
+        activity.trySend(Unit)
         when (val type = params.optNonNullString("type")) {
             "message.delta" ->
                 // The gateway marks the end of a text segment with an explicit null.

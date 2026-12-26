@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import json
+import sys
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -245,10 +246,11 @@ class RunLyricsTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
-    def run_cli(self, argv):
+    def run_cli(self, argv, stdin_text=""):
         buf = io.StringIO()
-        with redirect_stdout(buf):
-            code = songid.main(argv)
+        with patch.object(sys, "stdin", io.StringIO(stdin_text)):
+            with redirect_stdout(buf):
+                code = songid.main(argv)
         lines = [l for l in buf.getvalue().splitlines() if l.strip()]
         return code, json.loads(lines[-1])
 
@@ -266,6 +268,35 @@ class CliTest(unittest.TestCase):
         _, result = self.run_cli([])
         self.assertNotIn("a.wav", json.dumps(result))
         self.assertNotIn("http", json.dumps(result))
+
+    def test_lyrics_flag_still_works(self):
+        fake = FakeHttp(genius=genius_payload(genius_hit("lyric", 6, EXAMPLE_RESULT)), deezer=RuntimeError("must not be called"))
+        with patch.object(songid, "_http_json", fake):
+            code, result = self.run_cli(["--lyrics", "at first I was afraid", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(result["ok"], True)
+        self.assertEqual(result["match"]["title"], "Example Song")
+
+    def test_lyrics_stdin_reads_the_words_from_stdin(self):
+        fake = FakeHttp(genius=genius_payload(genius_hit("lyric", 6, EXAMPLE_RESULT)), deezer=RuntimeError("must not be called"))
+        with patch.object(songid, "_http_json", fake):
+            code, result = self.run_cli(["--lyrics-stdin", "--json"], stdin_text="at first I was afraid, I was petrified")
+        self.assertEqual(code, 0)
+        self.assertEqual(result["ok"], True)
+        self.assertEqual(result["match"]["title"], "Example Song")
+        self.assertEqual(result["match"]["source"], "genius")
+
+    def test_lyrics_stdin_combined_with_lyrics_or_audio_is_bad_arguments(self):
+        for argv in (["--lyrics-stdin", "--lyrics", "words", "--json"], ["--lyrics-stdin", "--audio", "a.wav", "--json"]):
+            code, result = self.run_cli(argv, stdin_text="words")
+            self.assertEqual(code, 1)
+            self.assertEqual(result, {"ok": False, "error": "bad arguments"})
+
+    def test_lyrics_stdin_with_empty_stdin_is_bad_arguments(self):
+        for stdin_text in ("", "   \n  "):
+            code, result = self.run_cli(["--lyrics-stdin", "--json"], stdin_text=stdin_text)
+            self.assertEqual(code, 1)
+            self.assertEqual(result, {"ok": False, "error": "bad arguments"})
 
 
 if __name__ == "__main__":

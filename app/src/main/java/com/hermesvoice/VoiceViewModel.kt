@@ -731,10 +731,20 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 val prepared = preparation?.awaitAndTake()
                 val guard = TurnGuard(settingsStore)
+                // One incremental renderer per turn: each delta feeds only the new suffix of the reply.
+                var replyStream = VisibleReplyStream()
+                var seenReplyLength = 0
                 val rawReply = hermesClient.runTurn(
                     promptText = prompt,
                     onDelta = { accumulated ->
-                        showPartialReply(accumulated)
+                        if (accumulated.length < seenReplyLength) {
+                            // The reply started over within this turn.
+                            replyStream = VisibleReplyStream()
+                            seenReplyLength = 0
+                        }
+                        replyStream.append(accumulated.substring(seenReplyLength))
+                        seenReplyLength = accumulated.length
+                        showPartialReply(replyStream.visible())
                         speakSession?.onAccumulatedDelta(accumulated)
                     },
                     onStatus = { status ->
@@ -921,8 +931,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Streams the reply so far, hiding (possibly partial) hermes-device action blocks. */
-    private fun showPartialReply(accumulated: String) {
-        val visible = DeviceActionParser.visibleReply(accumulated)
+    private fun showPartialReply(visible: String) {
         if (visible.isEmpty()) return
         _uiState.update { cur ->
             if (cur.phase == VoicePhase.Thinking || cur.phase == VoicePhase.Speaking) {

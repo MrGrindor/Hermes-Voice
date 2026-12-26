@@ -29,7 +29,7 @@ Phone (Hermes Voice)                                    Gateway host (/opt/data)
       card + spoken "Title — Artist"     ◀──────────────   shazamio 0.9.0 -> Shazam -> {ok, match:{...}}
 
   "what song has the lyrics ..." (normal voice/typed turn)
-      STT -> prompt (phone context)  ───────────────────▶   agent -> identify_song tool -> songid.py --lyrics "..." --json
+      STT -> prompt (phone context)  ───────────────────▶   agent -> identify_song tool -> songid.py --lyrics-stdin --json (words on stdin)
       reply spoken/streamed as usual ◀───────────────────   Genius lyric search, Deezer fallback -> {ok, match:{...}}
 ```
 
@@ -102,7 +102,7 @@ profile's skills; other devices.
   The handler receives the arguments dict plus `**kwargs` and returns a string. Tools of a new
   toolset are enabled on every platform by default. The tool is visible to the agent after the
   plugin loads / on a new session.
-- The auth provider on this box is `nous` only, so the `hermes-voice` skill's
+- On hosts where the gateway uses a different auth provider, the `hermes-voice` skill's
   `scripts/probe_voice_api.py` (basic provider) can no longer mint host-side bearer tokens —
   verify the mount from the app or in the webapp log (`Mounted plugin API routes: /api/plugins/songid/`).
 
@@ -127,11 +127,12 @@ Do not edit `<hermes-install>` or `/opt/data/config.yaml`.
 ### A1. `host/songid/songid.py` — one helper CLI for both lookups
 
 ```
-songid.py --audio FILE --json      # WAV / OGG / MP3 / … clip
-songid.py --lyrics TEXT --json     # lyric words
+songid.py --audio FILE --json        # WAV / OGG / MP3 / … clip
+songid.py --lyrics TEXT --json       # lyric words on the command line (manual use)
+songid.py --lyrics-stdin --json      # lyric words on stdin, so they never appear in argv
 ```
 
-- argparse: `--audio` | `--lyrics` (mutually exclusive, exactly one required), `--json`
+- argparse: `--audio` | `--lyrics` | `--lyrics-stdin` (mutually exclusive, exactly one required), `--json`
   (accepted; stdout is always the same single JSON object).
 - stdout = **one JSON object on the last line** (anything else goes to stderr):
   - hit:     `{"ok": true, "match": {"title": "Example Song", "artist": "Example Artist", "album": "Example Album", "year": "1978", "source": "shazam"}}`
@@ -210,7 +211,8 @@ plugin/dashboard/plugin_api.py
   - `POST /identify` — JSON body model (`data_url: str | None = None`, `mime_type: str | None = None`,
     `lyrics: str | None = None`, extra ignored):
     - exactly one of `data_url` / `lyrics` non-empty → else `HTTPException(400, "Invalid song identification request")`.
-    - `lyrics`: ≤ 500 chars (else 400), run `songid.py --lyrics <text> --json` (argv list, no shell).
+    - `lyrics`: ≤ 500 chars (else 400), run `songid.py --lyrics-stdin --json` with the words on the
+      child's stdin (never in argv).
     - `data_url`: must start `data:` and contain `;base64,` (else 400); decoded bytes ≤ 5 MB (else
       413 `"Song clip is too large"`); `mime_type` must be one of `audio/wav`, `audio/x-wav`,
       `audio/wave` (else 400). Write to `tempfile.NamedTemporaryFile(suffix=".wav", delete=False)`,
@@ -234,7 +236,7 @@ plugin/dashboard/plugin_api.py
       means unknown; finish the user's request in words from the returned title/artist.
     - handler: clamp `lyrics` to 500 chars (empty → `{"ok": false, "error": "no lyrics"}`);
       run the same subprocess helper as the route (share it by importing the sibling
-      `dashboard/plugin_api.py` the way `an existing plugin` loads siblings, or keep a
+      `dashboard/plugin_api.py` the way an existing plugin loads siblings, or keep a
       tiny copy — pick one, keep it small); return `json.dumps(result, ensure_ascii=False)`;
       any failure → `{"ok": false, "error": "unavailable"}` JSON.
     - `check_fn`: venv python + script exist (same check as `/health` `audio`).
