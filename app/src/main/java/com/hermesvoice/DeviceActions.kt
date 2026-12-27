@@ -1,6 +1,7 @@
 package com.hermesvoice
 
 import android.Manifest
+import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
@@ -8,10 +9,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
+import android.view.KeyEvent
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.net.URLEncoder
@@ -141,6 +145,8 @@ class DeviceActions(context: Context) {
                 "web_search" -> webSearch(action)
                 "call" -> callTarget(action)
                 "flashlight" -> flashlight(action)
+                "media_control" -> mediaControl(action)
+                "play_playlist" -> playPlaylist(action)
                 else -> notDone("Unsupported: $shownType")
             }
         } catch (_: ActivityNotFoundException) {
@@ -412,8 +418,54 @@ class DeviceActions(context: Context) {
         }
     }
 
+    /**
+     * Transport control for whatever is playing on the phone: one media key down+up on the active
+     * session. Needs no permission and never inspects the media session.
+     */
+    private fun mediaControl(action: DeviceAction): ActionResult {
+        val command = MediaControl.parse(action.stringArg("action"))
+            ?: return notDone("Unsupported: media_control")
+        val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return notDone("Couldn't control media")
+        return try {
+            val code = MediaControl.keyCode(command)
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+            done(MediaControl.label(command))
+        } catch (_: Exception) {
+            notDone("Couldn't control media")
+        }
+    }
+
+    /**
+     * Plexamp search-and-play of a playlist/song/artist by name: Plexamp picks by name, so [name]
+     * is passed as the user said it (without the word "playlist"). Launched through
+     * [ActivityLaunch] like open_app, so the background tap-to-run rules apply unchanged.
+     */
+    private fun playPlaylist(action: DeviceAction): ActionResult {
+        val name = clampedArg(action, "name")
+        if (name.isEmpty()) return notDone("Unsupported: play_playlist")
+
+        val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+            .setPackage(PLEXAMP_PACKAGE)
+            .putExtra(SearchManager.QUERY, name)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return ActivityLaunch.run(
+            appContext,
+            intent,
+            LaunchTexts(
+                task = "play \"$name\" in Plexamp",
+                done = "Playing $name · Plexamp",
+                failed = "Plexamp isn't installed",
+            ),
+        )
+    }
+
     companion object {
         private val PHONE_PATTERN = Regex("^[+0-9\\s\\-()]+$")
+
+        /** Plexamp's package, the only app `play_playlist` targets. */
+        private const val PLEXAMP_PACKAGE = "tv.plex.labs.plexamp"
 
         private const val CLOCK_APP_HINT = " · allow \"Display over other apps\" to use Clock"
 

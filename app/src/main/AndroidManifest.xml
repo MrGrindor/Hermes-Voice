@@ -43,6 +43,10 @@
         <intent>
             <action android:name="android.intent.action.SET_ALARM" />
         </intent>
+        <!-- To resolve Plexamp for play_playlist's MEDIA_PLAY_FROM_SEARCH (Android 11+ package visibility) -->
+        <intent>
+            <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+        </intent>
     </queries>
 
     <application

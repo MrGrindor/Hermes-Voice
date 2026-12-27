@@ -85,6 +85,25 @@ class DeviceActionParserTest {
     }
 
     @Test
+    fun mediaActionsRoundTrip() {
+        val raw = """
+            Pausing, then playing a playlist.
+            ```hermes-device
+            {"actions":[{"type":"media_control","action":"pause"},{"type":"play_playlist","name":"Example Playlist - Spotify"}]}
+            ```
+        """.trimIndent()
+
+        val parsed = DeviceActionParser.parse(raw)
+        assertEquals("Pausing, then playing a playlist.", parsed.text)
+        assertEquals(2, parsed.actions.size)
+        assertEquals("media_control", parsed.actions[0].type)
+        assertEquals("pause", parsed.actions[0].stringArg("action"))
+        assertEquals("play_playlist", parsed.actions[1].type)
+        assertEquals("Example Playlist - Spotify", parsed.actions[1].stringArg("name"))
+        assertFalse(parsed.unreadableDeviceBlock)
+    }
+
+    @Test
     fun noBlockLeavesTextUnchanged() {
         val raw = "The capital of France is Paris."
         val parsed = DeviceActionParser.parse(raw)

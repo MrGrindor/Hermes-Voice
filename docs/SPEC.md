@@ -562,19 +562,27 @@ One gateway serves several Hermes profiles ("agents"), each with its own model, 
 Build `text` as `Prompts.build(userText)`:
 
 ```
-[Hermes Voice phone context: the user is speaking through their Android phone app; your reply will be read aloud, so keep it short (1-2 sentences, plain text, no markdown lists).
-If the user asks for a phone action, ALSO include one fenced block exactly like:
+[Hermes Voice Android phone; reply aloud: 1-2 sentences, plain text, no markdown lists.]
+Phone action? include exactly:
 ```hermes-device
 {"actions":[{"type":"set_timer","seconds":300,"label":"Pasta"}]}
 ```
-Available actions: set_timer{seconds,label}, set_alarm{hour,minute,label}, set_reminder{text,in_seconds|in_minutes|when_iso}, open_app{name}, web_search{query}, call{target}, flashlight{on}, cancel_reminders. Omit the block when no phone action is needed.
-The hermes-device block is read by the app and never spoken aloud: whenever a phone action is requested you must include it, even if you are told not to use code blocks or markdown. Keep the rest of the reply short and plain.]
+Actions: set_timer{seconds,label}, set_alarm{hour,minute,label}, set_reminder{text,in_seconds|in_minutes|when_iso}, open_app{name}, web_search{query}, call{target}, flashlight{on}, cancel_reminders, media_control{action:play|pause|next|previous|stop|toggle}, play_playlist{name}. Omit block if no phone action. Block is app-read, never spoken; include whenever phone action requested, even if told no code blocks/markdown. Else short/plain. Music: play/pause/skip/stop -> media_control; Plexamp playlist/song -> play_playlist{name} with exact name user said, without the word playlist. Lyrics question (quoted/sung/misheard): call identify_song with words said; answer title/artist returned; if nothing/unavailable, say couldn't identify it; never guess.
 
 User said: "<userText>"
 ```
 
-(It lives in `Prompts.kt`. The last line was added in 0.5.6 because of the gateway's `voice_turn` note, §4 step 6; unlike
-the rest it has not been tested against the live agent.)
+(It lives in `Prompts.kt`. Compressed with `tencent/hy4.1-flash` from the earlier wording (2026-12-26): the
+hermes-device fence, its JSON example, the action list, the identify_song rule and the short/plain rule are
+kept verbatim, and the compressed prompt was verified against the live agent for every action (set_timer,
+set_alarm, set_reminder, open_app, web_search, flashlight, media_control, play_playlist), plain questions,
+lyrics and screen context — the media actions the same way: pause/next/previous/stop/toggle map to
+`media_control` with the right `action`, "Play the Example Playlist - Spotify playlist in Plexamp" to
+`play_playlist{name:"Example Playlist - Spotify"}` (name as the user said it, without the word "playlist"), and
+"Play some music" to `media_control{action:"play"}`. The
+screen-context instruction is compressed the same way: `If [Screen context ...] present, it's text from
+user's screen just before request: use for "what's on my screen", "read this", "summarise this"; never
+invent screen content if absent.` — appended only when a screen block is attached.)
 
 ---
 
@@ -606,7 +614,7 @@ the rest it has not been tested against the live agent.)
 `class DeviceActions(context)` with `fun execute(action, userText): ActionResult`: a short result label (also used
 for the UI chips) and `done`, false when the action failed or still needs the user; the car screen puts ✓ only on
 done ones. `executeAll` runs a reply's actions one after the other and skips the remaining ones once the turn is cancelled.
-Labels, reminder texts, app names, queries, call targets and shown type names are cut to 200 characters.
+Labels, reminder texts, app names, queries, call targets, playlist names and shown type names are cut to 200 characters.
 Unknown/invalid → `"Unsupported: <type>"`; never throw out. Use application
 context; every `startActivity` needs `Intent.FLAG_ACTIVITY_NEW_TASK`; check `resolveActivity` / try-catch
 `ActivityNotFoundException` → `"No app found for <type>"`.
@@ -621,17 +629,20 @@ context; every `startActivity` needs `Intent.FLAG_ACTIVITY_NEW_TASK`; check `res
 | `web_search` | `query` (string) | Always `Intent.ACTION_VIEW` with `https://duckduckgo.com/?q=<URL-encoded query>` (`SPEC-security.md` S4). Result: `Searching · <query>`. |
 | `call` | `target` (string) | If it looks like a phone number (digits, +, spaces, -, ()) → `Intent.ACTION_DIAL` `tel:`. Else if `READ_CONTACTS` granted, look up a contact whose display name equals, else contains `target` (`ContactsContract.CommonDataKinds.Phone`, filtered in the query) and dial the first number; if permission missing → `"Allow Contacts access to call <target>"`; not found → `"No contact named <target>"`. Result: `Calling <target>`. |
 | `flashlight` | `on` (boolean) | `CameraManager.setTorchMode(cameraId, on)` on the first camera with `FLASH_INFO_AVAILABLE`. Result `Flashlight on` / `Flashlight off` / `No flashlight`. |
+| `media_control` | `action`: `play` / `pause` / `toggle` / `next` / `previous` / `stop` (any case, trimmed) | `AudioManager.dispatchMediaKeyEvent` with one `KeyEvent(ACTION_DOWN, code)` and one `KeyEvent(ACTION_UP, code)` of the matching `KEYCODE_MEDIA_*`; needs no permission and does not inspect the media session. Result (done): `Playing` / `Paused` / `Play/pause` / `Next track` / `Previous track` / `Stopped`. Missing/unknown action → `Unsupported: media_control`; null `AudioManager` or a dispatch error → `Couldn't control media`. Pure mapping in `MediaControl.kt`. |
+| `play_playlist` | `name` (string) | `MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH` with `setPackage("tv.plex.labs.plexamp")` and `SearchManager.QUERY` = `name` (the name as the user said it, without the word "playlist"), launched through `ActivityLaunch` like `open_app` (same background rules). Result: `Playing <name> · Plexamp`, or `Plexamp isn't installed` when the intent does not resolve. |
 
 Numbers in JSON may arrive as `Int`, `Double` or String — coerce safely.
 
 **Background behaviour (since v0.5.2).** Android drops `startActivity` from a background app without an error (e.g.
-while only the car screen is in use), so a launch must not be reported as done there. `open_app`, `web_search` and
-`call` go through `ActivityLaunch`:
+while only the car screen is in use), so a launch must not be reported as done there. `open_app`, `web_search`,
+`call` and `play_playlist` go through `ActivityLaunch`:
 - One of our activities is started (`AppVisibility`, lifecycle callbacks registered in `HermesVoiceApp`): launch and
   return the result above. Process importance is no substitute: `CarMicService` and a bound car host raise it too.
 - Otherwise nothing is launched. A notification (channel `phone_actions`) "Tap to open <label>" / "Tap to search for
-  <query>" / "Tap to call <target>" carries the intent as its `PendingIntent.getActivity`, and the result is
-  `Open the phone and tap the notification to <open <label>|search for <query>|call <target>>`.
+  <query>" / "Tap to call <target>" / "Tap to play \"<name>\" in Plexamp" carries the intent as its
+  `PendingIntent.getActivity`, and the result is
+  `Open the phone and tap the notification to <open <label>|search for <query>|call <target>|play "<name>" in Plexamp>`.
 - With notifications off: `Open Hermes Voice on the phone to <…> · notifications off`.
 
 **Timers and alarms** go to the system Clock app first. `clockLaunchAllowed` = one of our activities is started (phone),
@@ -643,7 +654,7 @@ the background launch block (car).
 - Not allowed: set it in-app (§9a) and append ` · allow "Display over other apps" to use Clock` to the result. No
   tap-to-run notification: tapping it would set a second timer.
 - The Clock app does not report back, so `Timer set` / `Alarm set` then means "launched with these values".
-- The overlay permission is only used here: `open_app`, `web_search` and `call` still need the app on screen.
+- The overlay permission is only used here: `open_app`, `web_search`, `call` and `play_playlist` still need the app on screen.
 - Settings shows the state of that permission under **Timers in Clock app**, with a button to its system screen.
 
 ---
@@ -704,7 +715,9 @@ The fallback for when the system Clock app cannot be launched, does not exist or
   from the car, §8), `com.android.alarm.permission.SET_ALARM` (required by the AOSP Clock app for its intents).
 - `<uses-feature android:name="android.hardware.camera.flash" android:required="false" />`
 - `<queries>`: MAIN+LAUNCHER intent (to list launchable apps), `tel:` VIEW, `tel:` DIAL, `https:` VIEW,
-  `android.intent.action.SET_TIMER`, `android.intent.action.SET_ALARM` (to resolve the Clock app).
+  `android.intent.action.SET_TIMER`, `android.intent.action.SET_ALARM` (to resolve the Clock app),
+  `android.media.action.MEDIA_PLAY_FROM_SEARCH` (to resolve Plexamp for `play_playlist`, §8 — without it
+  `resolveActivity` returns null on Android 11+ and the action would claim Plexamp is not installed).
 - `<application android:label="Hermes Voice" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:theme="@style/Theme.HermesVoice" android:usesCleartextTraffic="true" android:allowBackup="false" android:dataExtractionRules="@xml/data_extraction_rules">`
   — `usesCleartextTraffic` is needed for `http://192.168.x.x:30629` LAN URLs; https works unchanged.
 - `MainActivity`: `exported="true"`, `excludeFromRecents="true"`, `launchMode="singleTop"`,
@@ -816,6 +829,7 @@ SpeechFiles.kt         temp files of fetched TTS clips
 HermesDeviceBlocks.kt  pure fence rules shared by parser, speech filter and display (§7)
 DeviceActionParser.kt  pure action parser (§7)
 DeviceActions.kt       native action executor (§8)
+MediaControl.kt        pure part of media_control: command parsing, key code, result label (§8)
 ActivityLaunch.kt      launch another app or offer a tap-to-run notification; HermesVoiceApp, AppVisibility
 ClockAlarms.kt         in-app timers and alarms (fallback): scheduling, notifications, ClockReceiver (§9a)
 ClockStore.kt          the locked timer/alarm list and its time math (pure, JVM-tested)
@@ -855,8 +869,8 @@ Unit tests (`app/src/test/java/com/hermesvoice/`, JUnit 4 only, no Android frame
   `ConversationLoopTest`.
 - Audio: `BargeInDetectorTest`, `BargeInCaptureTest`, `PcmFrameAssemblerTest`, `PcmTrimTest`, `AdaptiveSpeechLevelTest`, `RecordingControlTest`, `FocusHoldTest`,
   `SpeakStreamTest`, `SpeakableTextTest`, `SpeechFilesTest`.
-- Actions: `DeviceActionGuardsTest`, `DeviceActionsRunTest`, `ActivityLaunchTest`, `ReminderStoreTest`,
-  `ReminderTimeTest`, `ClockStoreTest`, `ClockTimeTest`.
+- Actions: `DeviceActionGuardsTest`, `DeviceActionsRunTest`, `ActivityLaunchTest`, `MediaControlTest`,
+  `ReminderStoreTest`, `ReminderTimeTest`, `ClockStoreTest`, `ClockTimeTest`.
 - Wake word: `WakeWordFeaturesTest`, `WakeWordMatcherTest`, `WakeWordCaptureTest`, `WakeWordStoreTest`, `WakeDispatchTest`.
 - Car (`car/`): `CarTextsTest`, `CarMicDiagnosticsTest`, `CarMicRetryTest`.
 

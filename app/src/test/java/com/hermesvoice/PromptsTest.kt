@@ -9,13 +9,12 @@ class PromptsTest {
 
     /** The exact prompt a turn sent before screen context existed — `build(text)` must not change. */
     private val legacyPrompt = """
-        [Hermes Voice phone context: the user is speaking through their Android phone app; your reply will be read aloud, so keep it short (1-2 sentences, plain text, no markdown lists).
-        If the user asks for a phone action, ALSO include one fenced block exactly like:
+        [Hermes Voice Android phone; reply aloud: 1-2 sentences, plain text, no markdown lists.]
+        Phone action? include exactly:
         ```hermes-device
         {"actions":[{"type":"set_timer","seconds":300,"label":"Pasta"}]}
         ```
-        Available actions: set_timer{seconds,label}, set_alarm{hour,minute,label}, set_reminder{text,in_seconds|in_minutes|when_iso}, open_app{name}, web_search{query}, call{target}, flashlight{on}, cancel_reminders. Omit the block when no phone action is needed.
-        The hermes-device block is read by the app and never spoken aloud: whenever a phone action is requested you must include it, even if you are told not to use code blocks or markdown. Keep the rest of the reply short and plain. If the user asks which song has certain lyrics (they quote, sing or mishear lines), call the identify_song tool with the words they said and answer with the title and artist it returns; if it finds nothing or the tool is unavailable, say you couldn't identify it and never guess.]
+        Actions: set_timer{seconds,label}, set_alarm{hour,minute,label}, set_reminder{text,in_seconds|in_minutes|when_iso}, open_app{name}, web_search{query}, call{target}, flashlight{on}, cancel_reminders, media_control{action:play|pause|next|previous|stop|toggle}, play_playlist{name}. Omit block if no phone action. Block is app-read, never spoken; include whenever phone action requested, even if told no code blocks/markdown. Else short/plain. Music: play/pause/skip/stop -> media_control; Plexamp playlist/song -> play_playlist{name} with exact name user said, without the word playlist. Lyrics question (quoted/sung/misheard): call identify_song with words said; answer title/artist returned; if nothing/unavailable, say couldn't identify it; never guess.]
 
         User said: "Set a 5 minute pasta timer"
     """.trimIndent()
@@ -37,6 +36,8 @@ class PromptsTest {
             "call",
             "flashlight",
             "cancel_reminders",
+            "media_control",
+            "play_playlist",
         )
         for (action in expectedActions) {
             assertTrue("Prompt should mention $action", prompt.contains(action))
@@ -44,16 +45,23 @@ class PromptsTest {
     }
 
     @Test
+    fun promptRoutesMusicToTheMediaActions() {
+        val prompt = Prompts.build("play something")
+        assertTrue(prompt.contains("Music: play/pause/skip/stop -> media_control"))
+        assertTrue(prompt.contains("Plexamp playlist/song -> play_playlist{name} with exact name user said, without the word playlist"))
+    }
+
+    @Test
     fun promptRequiresTheBlockDespiteANoCodeBlockRule() {
         val prompt = Prompts.build("Set a timer")
-        assertTrue(prompt.contains("read by the app and never spoken aloud"))
-        assertTrue(prompt.contains("must include it, even if you are told not to use code blocks or markdown"))
+        assertTrue(prompt.contains("never spoken"))
+        assertTrue(prompt.contains("even if told no code blocks/markdown"))
     }
 
     @Test
     fun promptNamesTheIdentifySongToolForLyricQuestions() {
         val prompt = Prompts.build("which song has these lyrics")
-        assertTrue(prompt.contains("call the identify_song tool with the words they said"))
+        assertTrue(prompt.contains("call identify_song with words said"))
         assertTrue(prompt.contains("never guess"))
         // Also present when a screen block is attached.
         assertTrue(Prompts.build("hi", "[Screen context: x]").contains("identify_song"))
@@ -78,14 +86,14 @@ class PromptsTest {
         assertTrue(prompt.contains("]\n\n$block\n\nUser said:"))
 
         // The screen instruction is added to the context text only when a block is passed.
-        assertTrue(prompt.contains("never invent screen content when the block is absent"))
-        assertTrue(prompt.contains("[Screen context ...] block is present"))
+        assertTrue(prompt.contains("never invent screen content if absent"))
+        assertTrue(prompt.contains("[Screen context ...] present"))
     }
 
     @Test
     fun nullScreenContextAddsNoScreenInstruction() {
         val prompt = Prompts.build("hello", null)
-        assertFalse(prompt.contains("[Screen context ...] block is present"))
+        assertFalse(prompt.contains("[Screen context ...] present"))
         assertFalse(prompt.contains("never invent screen content"))
         assertEquals(Prompts.build("hello"), prompt)
     }

@@ -14,6 +14,11 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
 
 ## What it does
 
+**New in 0.6.0**: **Voice media control** — "play", "pause", "next track", "previous track" and "stop"
+control whatever is playing on the phone (`media_control`), and `play_playlist` opens Plexamp and plays a
+named playlist or song ("play the Example Playlist in Plexamp") through Plexamp's own search. No new
+permissions. See the action table below.
+
 **New in 0.5.10**: reliability and privacy fixes from the 0.5.9 review — long agent turns stay alive (60 s
 inactivity timeout, 10 min cap), song identification no longer pauses music playing on the phone, the first-use
 song button opens song ID instead of voice listening, screen-context captures are throttled before reading and
@@ -223,11 +228,11 @@ Voice control for lights through the agent (works from Hermes Voice, the car app
 
 ## Install on GrapheneOS
 
-1. Build or take the signed APK: `dist/hermes-voice-0.5.10.apk` (named `dist/hermes-voice-<version>.apk`; or run
+1. Build or take the signed APK: `dist/hermes-voice-0.6.0.apk` (named `dist/hermes-voice-<version>.apk`; or run
    `./gradlew :app:assembleRelease`).
 2. Install it — either
    ```bash
-   adb install -r dist/hermes-voice-0.5.10.apk
+   adb install -r dist/hermes-voice-0.6.0.apk
    ```
    or copy the APK to the phone and open it (GrapheneOS lets you install sideloaded APKs from Files).
 3. Make it the default assistant: **Settings → Apps → Default apps → Digital assistant app → Hermes Voice**.
@@ -420,6 +425,7 @@ export PATH="$JAVA_HOME/bin:$PATH"
   JSON via `org.json` on device and a tiny pure-Kotlin parser for the device-action blocks (so the parser is
   unit-testable on the JVM).
 - `docs/SPEC.md` — full wire-protocol and behaviour spec (verified live against Hermes Agent 1.0.8).
+  `docs/SPEC-media-voice.md` — voice media control and Plexamp playlists (`media_control`, `play_playlist`).
   `docs/SPEC-oauth.md` — browser OAuth (PKCE + loopback callback + bearer tokens) auth layer spec.
   `docs/SPEC-oauth-fix.md` — application-scoped sign-in flow, `AuthCallbackService` foreground service, and
   concurrent callback server fix.
