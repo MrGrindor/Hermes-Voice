@@ -21,7 +21,7 @@ settle on the final screen, long streaming replies render incrementally, and son
 host process arguments. **New in 0.5.9**: **Song identification** — "what song is this?" by sound (the music-note button next to the mic, or
 just say it: the app records a 12 s clip and the gateway's `songid` plugin identifies it with Shazam on the host,
 then shows and speaks title and artist) or by lyrics ("what song has the lyrics …": the agent's `identify_song` tool
-searches Genius/Deezer). Needs the `songid` Hermes plugin enabled on the gateway — see **Host setup (songid)**;
+searches Genius/Deezer). Needs the `songid` Hermes plugin enabled on the gateway — see **Host plugins**;
 details in `docs/SPEC-song-id.md`. Also in 0.5.8: **conversation mode** (the phone listens again by itself after a
 spoken reply; end it with "stop", "goodbye" and friends, or Stop — **Settings → Conversation mode**), **interrupt by
 talking** (voice barge-in), the **"Hey Hermes" wake word** (on-device enrollment plus background listening —
@@ -74,7 +74,17 @@ each request — **Settings → Screen context**; details in `docs/SPEC-gemini-v
   "Title — Artist" (plus album/year when known) and speaks it. Asking which song has certain lyrics goes through the
   agent's `identify_song` tool instead (Genius/Deezer lyric search on the host). The clip goes only to your own
   gateway (which queries Shazam); no new app permissions and no API keys in the app. Needs the `songid` plugin
-  enabled on the gateway — see *Host setup (songid)* below.
+  enabled on the gateway — see *Host plugins* below.
+- **Voice media control**: `media_control{action}` sends media keys to whatever is playing on the phone
+  (`play` / `pause` / `toggle` / `next` / `previous` / `stop`). `play_playlist{name}` opens Plexamp and plays a
+  playlist or song by name through Plexamp's own search; say the name as Plexamp knows it, without the word
+  "playlist" ("play the Example Playlist in Plexamp"). Plexamp is the only app targeted; see the
+  action table below.
+- **Smart lights** (host plugin `lights`): "turn on the lights", "turn off the desk lamp", "dim the desk lamp to
+  40%", "set the desk lamp to warm white". The `lights` Hermes plugin gives the agent `list_lights` and
+  `control_lights` tools for **Roku Smart Home** (cloud), **TP-Link Kasa** (LAN) and optionally **Home Assistant**
+  (other brands). It must be enabled in the agent profile the app uses (the app's **Agent profile** setting; it
+  may not be the default profile) — see **Host plugins** below.
 - **Car tile (AARE / Gearslip / myCar / Android Auto)**: a Car App Library tile so you can talk to Hermes from
   the car screen, with the car's own microphone where the host offers it — see **Car (AARE / Gearslip / myCar /
   Android Auto)** below.
@@ -89,6 +99,8 @@ each request — **Settings → Screen context**; details in `docs/SPEC-gemini-v
 | `web_search` | "Search for the weather tomorrow" | Opens DuckDuckGo (`https://duckduckgo.com/?q=…`) in the browser |
 | `call` | "Call 555-1234" / "Call Mom" | Opens the dialer (`ACTION_DIAL`). Contact names need Contacts permission |
 | `flashlight` | "Turn on the flashlight" | `CameraManager.setTorchMode` |
+| `media_control` | "Pause the music" / "Next track" | Sends the matching media key (`play`/`pause`/`toggle`/`next`/`previous`/`stop`) to whatever is playing |
+| `play_playlist` | "Play the Example Playlist in Plexamp" | Plexamp search-and-play (`MEDIA_PLAY_FROM_SEARCH` + `query` = the name as said, without "playlist"); result `Playing <name> · Plexamp` |
 
 **Timers and alarms** go to the system Clock app first. Hermes Voice keeps its own timer or alarm instead when
 
@@ -104,9 +116,9 @@ stopped (10 min at most). In-app timers follow the phone's wall clock, so changi
 hands a timer or alarm to the Clock app but gets no confirmation back: "Timer set" then means that the Clock app was
 launched with it.
 
-`open_app`, `web_search` and `call` launch directly only while Hermes Voice is on the phone's screen (the overlay
-permission does not change that); otherwise they post a notification to tap and say so ("Open the phone and tap the
-notification to open Spotify"). In-app timers and alarms, reminders and these taps all need the **Notifications**
+`open_app`, `web_search`, `call` and `play_playlist` launch directly only while Hermes Voice is on the phone's
+screen (the overlay permission does not change that); otherwise they post a notification to tap and say so ("Open
+the phone and tap the notification to open Spotify"). In-app timers and alarms, reminders and these taps all need the **Notifications**
 permission; without it the result ends in "notifications off".
 
 Other abilities come from Hermes itself (questions, research, calendar/email tools, notes, cron, …) — anything
@@ -150,20 +162,64 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
     LAN IPs (and `localhost`), and your sign-in token travels unencrypted — Settings warns about this.
 - Android 9+ (GrapheneOS on a Pixel is the target).
 
-## Host setup (songid)
+## Host plugins
+
+The app is a thin client: extra abilities come from **Hermes gateway plugins** on the host (agent tools, and for
+song ID a Webapp route). They add no app permissions and no API keys in the app. Enable each plugin in every agent
+profile the app uses — the **default** profile and the profile selected in the app's **Agent profile** setting
+(which may not be the default profile).
+
+| Plugin | What it adds | Tools / routes |
+|---|---|---|
+| `songid` | song identification (sound via Shazam; lyrics via Genius/Deezer) | `identify_song`, `POST /api/plugins/songid/identify` |
+| `lights` | smart lights and plugs (Roku Smart Home, TP-Link Kasa, Home Assistant) | `list_lights`, `control_lights`, `GET/POST /api/plugins/lights/setup` |
+
+### `songid` — song identification
 
 Song identification needs the `songid` Hermes plugin on the gateway host:
 
 1. On the host, run `host/songid/install.sh` from this repo. It installs `/opt/data/tools/songid` (its own venv with
    `shazamio==0.9.0` plus the `songid.py` helper) and copies the plugin to `/opt/data/plugins/songid`. Idempotent;
    it does not touch Hermes itself or any running service.
-2. Add `- songid` to `plugins.enabled` in the gateway's `config.yaml` (default profile).
+2. Add `- songid` to `plugins.enabled` in the gateway's `config.yaml` (default profile; add it to the profile the
+   phone app uses as well when that is not the default).
 3. That's it: the running Webapp listener hot-mounts `POST /api/plugins/songid/identify` (and `GET …/health`) on the
    first request — check the webapp log for `Mounted plugin API routes: /api/plugins/songid/`; restart the gateway
    if it still 404s.
 
-Without the plugin the app says "Song recognition isn't set up on this server". Details in `docs/SPEC-song-id.md` and
-`docs/SPEC.md` §1e.
+Without the plugin the app says "Song recognition isn't set up on this server". Details in `docs/SPEC-song-id.md`
+and `docs/SPEC.md` §1e.
+
+### `lights` — smart lights and plugs
+
+Voice control for lights through the agent (works from Hermes Voice, the car app, Desktop or Telegram).
+
+- **Tools**: `list_lights` lists devices with state and capabilities; `control_lights{device, action, value}` does
+  `on`, `off`, `toggle`, `brightness` (0-100), `color_temp` (kelvin, e.g. 2700 warm to 6500 cool) and `color`
+  (`#rrggbb` or a name). `device` is the name the user said (partial names and Roku room groups match); `all` is
+  every light, sent to all of them at the same time (each light is still independent, so an offline or
+  unresponsive bulb does not block the rest); `everything` adds plugs.
+- **Backends**:
+  - **Roku Smart Home** (cloud, via the `roku-smarthome` package): needs a one-time my.roku.com/smarthome session
+    cookie. Roku returns grouped bulbs inside the room group; the plugin lists the group and the individual bulbs
+    inside it (e.g. a room group such as **Living Room** plus its bulbs).
+  - **TP-Link Kasa** (LAN, via `python-kasa`): no account; scans the configured subnet for Kasa plugs/bulbs.
+  - **Home Assistant** (optional REST `home_assistant.url` + `token`): covers Hue, LIFX, WiZ, Tuya and other brands.
+- **Install / enable**: the plugin lives at `/opt/data/plugins/lights` with its helper `/opt/data/tools/lights`
+  (venv: `roku-smarthome`, `python-kasa`, `requests`), config and docs in `/opt/data/lights/README.md`. Enable it
+  for the default profile with `hermes plugins enable lights`. If Hermes Voice uses another profile (check its
+  **Agent profile** setting), copy the plugin to `/opt/data/profiles/<profile>/plugins/lights` and run
+  `HERMES_HOME=/opt/data/profiles/<profile> hermes plugins enable lights`. Then tap **New conversation** once in
+  Hermes Voice — an already-open conversation keeps its cached agent (without the new tools) until you do.
+- **Roku sign-in**: open `/api/plugins/lights/setup` in the same browser as Hermes (e.g.
+  `https://<gateway>/api/plugins/lights/setup`) and paste a Cookie header / **Copy as cURL** of the `leaves`
+  request from my.roku.com/smarthome, `ks.session=...`, or a cookie-editor JSON export. Roku rotates the session
+  cookie on every request; sign in in a Private tab with **Stay signed in**, close the Roku tab before pasting,
+  and don't reopen my.roku.com in regular Safari afterwards. If Roku returns "session expired", import a fresh
+  cookie the same way.
+- **Config**: `/opt/data/lights/config.json` (Roku cookie path, Kasa `lan_cidr`/`hosts`, optional Home Assistant
+  URL/token); the cookie is saved mode 600 at `/opt/data/lights/roku-cookies.json`. Full notes:
+  `/opt/data/lights/README.md`.
 
 ## Install on GrapheneOS
 
