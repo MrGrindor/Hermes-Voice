@@ -243,11 +243,18 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         launchTurn {
             val preparation = TurnPreparation(this, hermesClient)
             activePreparation = preparation
+            val transcription = StreamingStt(viewModelScope, hermesClient::openTranscribeStream)
             try {
+                transcription.start()
                 // Waits (briefly) for a cancelled recording to let go of the microphone.
-                val result = voiceRecorder.record(stop, onLevel = ::showMicLevel)
-                answerRecording(result, timing, preparation)
+                val result = voiceRecorder.record(
+                    stop,
+                    onLevel = ::showMicLevel,
+                    onPcm = transcription::feed,
+                )
+                answerRecording(result, timing, preparation, transcription)
             } finally {
+                transcription.cancel()
                 finishPreparation(preparation)
             }
         }
@@ -279,6 +286,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         result: RecordingResult,
         timing: TurnTiming,
         preparation: TurnPreparation,
+        transcription: StreamingStt? = null,
     ): Boolean {
         timing.mark(TurnMark.Recorded)
         return when (result) {
@@ -297,7 +305,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 showError(result.message, canRetry = false)
                 false
             }
-            is RecordingResult.Recorded -> transcribeAndRespond(result.pcm, timing, preparation)
+            is RecordingResult.Recorded -> transcribeAndRespond(result.pcm, timing, preparation, transcription)
         }
     }
 
@@ -442,6 +450,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         pcm: ShortArray,
         timing: TurnTiming,
         preparation: TurnPreparation,
+        transcription: StreamingStt? = null,
     ): Boolean {
         _uiState.update {
             it.copy(
@@ -450,10 +459,15 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         val transcript = try {
-            val wavBytes = withContext(Dispatchers.Default) {
-                WavEncoder.encode(pcm, VoiceRecorder.SAMPLE_RATE)
+            val streamed = transcription?.finish()
+            if (streamed is TranscribeOutcome.Transcript) {
+                streamed.text.also { timing.mark(TurnMark.Transcribed) }
+            } else {
+                val wavBytes = withContext(Dispatchers.Default) {
+                    WavEncoder.encode(pcm, VoiceRecorder.SAMPLE_RATE)
+                }
+                hermesClient.transcribe(wavBytes).also { timing.mark(TurnMark.Transcribed) }
             }
-            hermesClient.transcribe(wavBytes).also { timing.mark(TurnMark.Transcribed) }
         } catch (e: Exception) {
             rethrowIfCancelled(e)
             preparation.close()

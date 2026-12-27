@@ -28,6 +28,7 @@ class VoiceRecorder(private val context: Context) {
     suspend fun record(
         stop: StopToken,
         onLevel: (Float) -> Unit = {},
+        onPcm: (ByteArray) -> Unit = {},
     ): RecordingResult = withContext(Dispatchers.IO) {
         micGate.hold(busy = { RecordingResult.Error("Microphone is still busy — try again") }) {
             if (stop.isRequested) return@hold RecordingResult.Cancelled
@@ -35,7 +36,7 @@ class VoiceRecorder(private val context: Context) {
             val focusLost = AtomicBoolean(false)
             try {
                 focus.acquire(onLost = { focusLost.set(true) })
-                capture(stop, focusLost, onLevel)
+                capture(stop, focusLost, onLevel, onPcm)
             } finally {
                 focus.release()
             }
@@ -47,6 +48,7 @@ class VoiceRecorder(private val context: Context) {
         stop: StopToken,
         focusLost: AtomicBoolean,
         onLevel: (Float) -> Unit,
+        onPcm: (ByteArray) -> Unit,
     ): RecordingResult {
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
@@ -89,6 +91,7 @@ class VoiceRecorder(private val context: Context) {
             if (remainder != null && remainder.isNotEmpty()) {
                 chunks.add(remainder)
                 totalSamples += remainder.size
+                onPcm(encodePcm16Le(remainder))
             }
         }
 
@@ -117,6 +120,7 @@ class VoiceRecorder(private val context: Context) {
                 for (frame in frames) {
                     chunks.add(frame)
                     totalSamples += frame.size
+                    onPcm(encodePcm16Le(frame))
 
                     onLevel(levelOf(frame))
 
@@ -194,6 +198,17 @@ class VoiceRecorder(private val context: Context) {
         /** The level bar's value (0..1) for [frame]. */
         internal fun levelOf(frame: ShortArray): Float =
             (VoiceEndpointer.computeRms(frame) / LEVEL_FULL_SCALE_RMS).toFloat().coerceIn(0f, 1f)
+
+        /** Little-endian 16-bit PCM for a live STT stream. */
+        internal fun encodePcm16Le(frame: ShortArray): ByteArray {
+            val out = ByteArray(frame.size * 2)
+            for (i in frame.indices) {
+                val sample = frame[i].toInt()
+                out[2 * i] = (sample and 0xFF).toByte()
+                out[2 * i + 1] = ((sample shr 8) and 0xFF).toByte()
+            }
+            return out
+        }
     }
 }
 

@@ -168,6 +168,23 @@ class HermesClient internal constructor(
         }
     }
 
+    /**
+     * Opens the gateway's live transcription stream for this voice turn, or null when ticket/auth
+     * fails so the caller can fall back to uploading the recorded clip.
+     */
+    internal suspend fun openTranscribeStream(): TranscribeStream? = withContext(Dispatchers.IO) {
+        try {
+            val (_, wsUrl) = fetchTicketedWsUrl(TRANSCRIBE_STREAM_WS_PATH + "?purpose=conversation")
+            TranscribeStream(url = wsUrl, webSockets = HermesHttp.webSocket).also {
+                if (!it.start()) return@withContext null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** The server base URL and a ticketed WebSocket URL for [path] from the same server. */
     private suspend fun fetchTicketedWsUrl(path: String = GATEWAY_WS_PATH): Pair<String, String> {
         var httpBase = ""
@@ -378,12 +395,15 @@ class HermesClient internal constructor(
 
         internal const val GATEWAY_WS_PATH = "/api/ws"
         internal const val SPEAK_STREAM_WS_PATH = "/api/audio/speak-stream"
+        internal const val TRANSCRIBE_STREAM_WS_PATH = "/api/audio/transcribe-stream"
 
         private const val WARM_REQUEST_TIMEOUT_MS = 2_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-        internal fun ticketedWsUrl(wsBase: String, path: String, ticket: String): String =
-            "$wsBase$path?ticket=${URLEncoder.encode(ticket, "UTF-8")}"
+        internal fun ticketedWsUrl(wsBase: String, path: String, ticket: String): String {
+            val separator = if ("?" in path) "&" else "?"
+            return "$wsBase$path${separator}ticket=${URLEncoder.encode(ticket, "UTF-8")}"
+        }
 
         internal fun isPreparedAuthValid(
             preparedBaseUrl: String?,

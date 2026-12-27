@@ -14,6 +14,12 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
 
 ## What it does
 
+**New in 0.6.1**: **Live speech-to-text** — spoken turns stream microphone audio to the gateway's
+`/api/audio/transcribe-stream` while you talk, so the transcript is ready when you stop instead of
+being uploaded and transcribed afterwards. Needs a gateway STT provider with a live wire (for
+example the OpenRouter realtime provider); servers without one fall back to the old clip upload.
+The transcription step measured under 0.1 s per turn, down from around 0.7 s.
+
 **New in 0.6.0**: **Voice media control** — "play", "pause", "next track", "previous track" and "stop"
 control whatever is playing on the phone (`media_control`), and `play_playlist` opens Plexamp and plays a
 named playlist or song ("play the Example Playlist in Plexamp") through Plexamp's own search. No new
@@ -228,11 +234,11 @@ Voice control for lights through the agent (works from Hermes Voice, the car app
 
 ## Install on GrapheneOS
 
-1. Build or take the signed APK: `dist/hermes-voice-0.6.0.apk` (named `dist/hermes-voice-<version>.apk`; or run
+1. Build or take the signed APK: `dist/hermes-voice-0.6.1.apk` (named `dist/hermes-voice-<version>.apk`; or run
    `./gradlew :app:assembleRelease`).
 2. Install it — either
    ```bash
-   adb install -r dist/hermes-voice-0.6.0.apk
+   adb install -r dist/hermes-voice-0.6.1.apk
    ```
    or copy the APK to the phone and open it (GrapheneOS lets you install sideloaded APKs from Files).
 3. Make it the default assistant: **Settings → Apps → Default apps → Digital assistant app → Hermes Voice**.
@@ -445,7 +451,8 @@ export PATH="$JAVA_HOME/bin:$PATH"
   - Agent turn: `GatewayTurnRunner` / `GatewayTurn` (one agent turn over the WebSocket JSON-RPC), `GatewayJson`,
     `StreamedText`, `TurnGuard` (drops replies of a signed-out or cleared conversation), `TurnTiming` (timing log),
     `Prompts`.
-  - Audio in: `VoiceRecorder`, `BargeInRecorder` / `BargeInCapture` / `BargeInDetector` (interrupting a reply by
+  - Audio in: `VoiceRecorder`, `TranscribeStream` (live transcription WebSocket and the coordinator
+    that buffers audio while it opens), `BargeInRecorder` / `BargeInCapture` / `BargeInDetector` (interrupting a reply by
     talking), `RecordingControl`, `FocusHold`, `VoiceEndpointer`, `AdaptiveSpeechLevel`,
     `PcmFrameAssembler`, `PcmTrim` (cuts off silence), `WavEncoder`, `CarMicService`.
   - Wake word: `WakeWordService` (background listening), `WakeWordCapture`, `WakeWordFeatures` (MFCC), `WakeWordMatcher`
@@ -462,7 +469,7 @@ export PATH="$JAVA_HOME/bin:$PATH"
     refresh races, session and auth generations, URL normalisation/cleartext policy;
   - turns: gateway protocol incl. prepared connections and ping (`GatewayTurnRunnerTest`, `GatewayTurnTest`), response
     size limit (`CancellableCallsTest`), choosing the agent (`AgentProfileTest`), `StreamedTextTest`, `TurnGuardTest`, `TurnTimingTest`, prompt contents;
-  - speech: `SpeakStreamTest`, `SpeakableTextTest`, `SpeechFilesTest`;
+  - speech: `SpeakStreamTest`, `TranscribeStreamTest`, `SpeakableTextTest`, `SpeechFilesTest`;
   - audio: WAV header, VAD end-pointing and adaptive level, PCM frame assembly, `PcmTrimTest`, voice barge-in
     (`BargeInDetectorTest`, `BargeInCaptureTest`), recording stop/hand-over, audio focus bookkeeping;
   - wake word: `WakeWordFeaturesTest`, `WakeWordMatcherTest`, `WakeWordCaptureTest`, `WakeWordStoreTest`, `WakeDispatchTest`
@@ -494,7 +501,8 @@ export PATH="$JAVA_HOME/bin:$PATH"
   survive reboot via `BootReceiver`, but only ring once the phone has been unlocked after the reboot.
 - A pending in-app alarm cannot be listed or cancelled in the app yet (a running in-app timer can, from its notification), and it
   keeps its moment in time when the phone changes time zone.
-- Speech input is not streamed: the recording is uploaded and transcribed after you stop speaking.
+- Speech input streams to the gateway (`/api/audio/transcribe-stream`) when its STT provider supports
+  live transcription; otherwise the recorded clip is uploaded and transcribed after you stop speaking.
 - Only spoken turns on the phone stream their speech; typed turns and the car play one clip per reply. Interrupting a
   reply takes a tap: Hermes does not listen while it speaks.
 - **Retry** appears only when the request did not reach the agent. If the connection is lost later, Hermes says that the

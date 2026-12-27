@@ -6,11 +6,11 @@ Let the user pick which Hermes **profile** ("agent": `default`, `work`, `home`, 
 their turns, from Hermes Voice Settings. Today every turn goes to the gateway's launch profile
 (`default`). The gateway already multiplexes profiles; the client only has to name the profile.
 
-## Verified wire protocol (probed against the live gateway, Hermes Agent on this host)
+## Verified wire protocol (probed against a running Hermes gateway)
 
 - `GET /api/profiles` with `Authorization: Bearer <access>` →
-  `200 {"profiles": [{"name": "default", "display_name": "", "is_default": true, "model": "…", "provider": "…", "description": "…", "skill_count": 0, …}, …], "unfinished_deletes": […]}`
-  (verified: returned default, work, other, home). Rows with blank `name` are skipped.
+  `200 {"profiles": [{"name": "default", "display_name": "", "is_default": true, "model": "…", "provider": "…", "description": "…", "skill_count": 0, …}, …], "unfinished_deletes": […]}`.
+  Rows with blank `name` are skipped.
   `display_name` is often empty — fall back to `name`. The same bearer flow as
   `HermesClient.checkVoiceConfig()` (`executeAuthenticated`) works.
 - Gateway WS JSON-RPC: `session.create`, `session.resume`, `prompt.submit` and
@@ -23,7 +23,7 @@ their turns, from Hermes Voice Settings. Today every turn goes to the gateway's 
   `4064` (legacy sidecar).
 - Verified live: `session.create` with `"profile": "work"` creates the session in the **work**
   profile's store (`ref.profile_id` = `<profile-dir>`); `prompt.submit` with
-  `"profile": "work"` was answered by work's model (`deepseek…`) and `message.complete` came
+  `"profile": "work"` was answered by the work profile's model and `message.complete` came
   back in the normal shape.
 - **Important:** after the socket is recreated, `session.resume` **without** `"profile"` on a
   non-default-profile session answers `4001 not_found`; with `"profile": "work"` it resumes
