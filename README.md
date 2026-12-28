@@ -4,7 +4,7 @@
 
 # Hermes Voice
 
-An Android voice-assistant app that makes your **Hermes Agent** the phone's **default digital assistant**.
+An Android voice-assistant app that makes your **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** the phone's **default digital assistant**.
 
 It targets **GrapheneOS** (AOSP, no Google Play Services, no Google STT/TTS): the app is a thin voice client,
 and all intelligence, speech-to-text, text-to-speech and memory stay on your Hermes gateway.
@@ -14,35 +14,36 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
 
 ## What it does
 
-**New in 0.6.1**: **Live speech-to-text** — spoken turns stream microphone audio to the gateway's
-`/api/audio/transcribe-stream` while you talk, so the transcript is ready when you stop instead of
-being uploaded and transcribed afterwards. Needs a gateway STT provider with a live wire (for
-example the OpenRouter realtime provider); servers without one fall back to the old clip upload.
-The transcription step measured under 0.1 s per turn, down from around 0.7 s.
+**Latest additions**
 
-**New in 0.6.0**: **Voice media control** — "play", "pause", "next track", "previous track" and "stop"
-control whatever is playing on the phone (`media_control`), and `play_playlist` opens Plexamp and plays a
-named playlist or song ("play the Example Playlist in Plexamp") through Plexamp's own search. No new
-permissions. See the action table below.
+- **Live speech-to-text (0.6.1)** — spoken turns stream 16 kHz mono audio to the gateway's
+  `/api/audio/transcribe-stream` while you talk, so the transcript is ready when you stop. Needs a
+  gateway STT provider with a live wire (for example the OpenRouter realtime provider); otherwise
+  the app falls back to uploading the clip to `/api/audio/transcribe`. In testing this cut the
+  transcription stage from around 0.7 s to under 0.1 s.
+- **Nextcloud Notes lists (host plugin `nextcloud_notes`)** — create grocery, shopping and to-do
+  lists in Nextcloud Notes by voice, add items, check items off, remove them and read the list back.
+  See **Host plugins** below for setup and examples.
+- **Voice media control (0.6.0)** — "play", "pause", "next track", "previous track" and "stop"
+  control whatever is playing on the phone (`media_control`), and `play_playlist` opens Plexamp and
+  plays a named playlist or song through Plexamp's own search.
+- **Smart lights (host plugin `lights`)** — on/off, toggle, brightness, colour temperature and
+  colour for Roku Smart Home, TP-Link Kasa and (optionally) Home Assistant devices.
+- **Song identification (0.5.9)** — identify music by sound (Shazam on the host) or by lyrics
+  (Genius/Deezer), with the song-ID card and spoken title/artist.
 
-**New in 0.5.10**: reliability and privacy fixes from the 0.5.9 review — long agent turns stay alive (60 s
-inactivity timeout, 10 min cap), song identification no longer pauses music playing on the phone, the first-use
-song button opens song ID instead of voice listening, screen-context captures are throttled before reading and
-settle on the final screen, long streaming replies render incrementally, and song-ID lyrics no longer appear in
-host process arguments. **New in 0.5.9**: **Song identification** — "what song is this?" by sound (the music-note button next to the mic, or
-just say it: the app records a 12 s clip and the gateway's `songid` plugin identifies it with Shazam on the host,
-then shows and speaks title and artist) or by lyrics ("what song has the lyrics …": the agent's `identify_song` tool
-searches Genius/Deezer). Needs the `songid` Hermes plugin enabled on the gateway — see **Host plugins**;
-details in `docs/SPEC-song-id.md`. Also in 0.5.8: **conversation mode** (the phone listens again by itself after a
-spoken reply; end it with "stop", "goodbye" and friends, or Stop — **Settings → Conversation mode**), **interrupt by
-talking** (voice barge-in), the **"Hey Hermes" wake word** (on-device enrollment plus background listening —
-**Settings → Wake word**), and **screen context** (opt-in Accessibility text snapshot of the last screen attached to
-each request — **Settings → Screen context**; details in `docs/SPEC-gemini-voice-1.md` … `-4.md`).
+**Also built in:** conversation mode, voice barge-in, the on-device "Hey Hermes" wake word, opt-in
+screen context, quick phone actions (timers, alarms, reminders, open app, web search, dialer,
+flashlight), and a car tile for AARE, Gearslip, myCar and Android Auto. See `docs/` for the detailed
+specs behind these features.
 
 - **Assistant role**: implements `android.intent.action.ASSIST`; selectable in
   **Settings → Apps → Default apps → Digital assistant app** (GrapheneOS/AOSP).
-- **Voice in**: records with `AudioRecord`, energy-based end-pointing (auto-stop on silence), uploads WAV to the
-  Hermes gateway's `/api/audio/transcribe` (whatever STT the gateway is configured with — e.g. local whisper).
+- **Voice in**: records with `AudioRecord` and energy-based end-pointing (auto-stop on silence). While you
+  speak, the app streams 16 kHz mono PCM to the gateway's `/api/audio/transcribe-stream?purpose=conversation`
+  when its STT provider supports live transcription, so the transcript is ready when you stop. If that
+  route is unavailable or fails, it uploads the recorded WAV to `/api/audio/transcribe` (whatever STT the
+  gateway is configured with — e.g. local Whisper).
 - **Brain**: drives the real Hermes agent over the gateway WebSocket JSON-RPC protocol
   (`session.create` / `session.resume` → `prompt.submit` → `message.delta` / `message.complete`), so the
   assistant has your agent's memory, skills, tools and session history. A `hermes-voice` conversation persists
@@ -96,6 +97,12 @@ each request — **Settings → Screen context**; details in `docs/SPEC-gemini-v
   `control_lights` tools for **Roku Smart Home** (cloud), **TP-Link Kasa** (LAN) and optionally **Home Assistant**
   (other brands). It must be enabled in the agent profile the app uses (the app's **Agent profile** setting; it
   may not be the default profile) — see **Host plugins** below.
+- **Nextcloud Notes lists** (host plugin `nextcloud_notes`): "make a grocery list in Nextcloud Notes with
+  milk, eggs and bread", "add butter to my grocery list", "check off the milk on my grocery list",
+  "remove the bread from my grocery list", "what's on my grocery list?". The `nextcloud_notes` plugin
+  gives the agent tools to create/read notes and manage Markdown checklist lists (add items, mark items
+  done, remove items) in your Nextcloud Notes account. It must be enabled in the agent profile the app
+  uses — see **Host plugins** below.
 - **Car tile (AARE / Gearslip / myCar / Android Auto)**: a Car App Library tile so you can talk to Hermes from
   the car screen, with the car's own microphone where the host offers it — see **Car (AARE / Gearslip / myCar /
   Android Auto)** below.
@@ -117,7 +124,8 @@ each request — **Settings → Screen context**; details in `docs/SPEC-gemini-v
 
 - the Clock app may not be launched: Android silently blocks launching another app while Hermes Voice is in the
   background, e.g. for a request from the car screen. **Settings → Timers in Clock app** shows whether "Display over
-  other apps" is granted to Hermes Voice, which lifts that block, and has a button to allow it. Without it the result
+  other apps" is granted to Hermes Voice, which lifts that block for the Clock app and for
+  `play_playlist`, and has a button to allow it. Without it the Clock result
   says `allow "Display over other apps" to use Clock`; or
 - no single app handles the request: there is no Clock app, or there are several and no default (Android would only
   open its chooser).
@@ -127,10 +135,12 @@ stopped (10 min at most). In-app timers follow the phone's wall clock, so changi
 hands a timer or alarm to the Clock app but gets no confirmation back: "Timer set" then means that the Clock app was
 launched with it.
 
-`open_app`, `web_search`, `call` and `play_playlist` launch directly only while Hermes Voice is on the phone's
-screen (the overlay permission does not change that); otherwise they post a notification to tap and say so ("Open
-the phone and tap the notification to open Spotify"). In-app timers and alarms, reminders and these taps all need the **Notifications**
-permission; without it the result ends in "notifications off".
+`open_app`, `web_search`, `call` and `play_playlist` launch directly while Hermes Voice is on the phone's
+screen. From the car, `play_playlist` also launches Plexamp directly when **"Display over other apps"** is
+allowed for Hermes Voice (**Settings → Timers in Clock app**), the same permission used for Clock launches;
+without it — and for `open_app`, `web_search` and `call` from the car — they post a notification to tap
+("Open the phone and tap the notification to open Spotify"). In-app timers and alarms, reminders and these
+taps all need the **Notifications** permission; without it the result ends in "notifications off".
 
 Other abilities come from Hermes itself (questions, research, calendar/email tools, notes, cron, …) — anything
 the agent can do, it can answer aloud.
@@ -152,6 +162,7 @@ adb shell am start -n com.hermesvoice/.MainActivity --es prompt "set a timer for
   The app uses these gateway endpoints (verified against Hermes Agent v1.0.8):
   `GET /auth/native/authorize` · `POST /auth/native/token` · `POST /auth/native/refresh` · `GET /api/auth/me` ·
   `POST /api/auth/ws-ticket` · `WS /api/ws` (JSON-RPC) · `POST /api/audio/transcribe` ·
+  `WS /api/audio/transcribe-stream` (optional live STT; falls back to the upload when unavailable) ·
   `POST /api/audio/speak` · `WS /api/audio/speak-stream` · `GET /api/audio/voice-config`. Each WebSocket is opened
   with its own one-time ticket from `/api/auth/ws-ticket`. (`speak-stream` was checked against the gateway's source, not
   as part of that live check.)
@@ -184,6 +195,7 @@ profile the app uses — the **default** profile and the profile selected in the
 |---|---|---|
 | `songid` | song identification (sound via Shazam; lyrics via Genius/Deezer) | `identify_song`, `POST /api/plugins/songid/identify` |
 | `lights` | smart lights and plugs (Roku Smart Home, TP-Link Kasa, Home Assistant) | `list_lights`, `control_lights`, `GET/POST /api/plugins/lights/setup` |
+| `nextcloud_notes` | grocery, shopping and to-do lists in Nextcloud Notes | `list_nextcloud_notes`, `get_nextcloud_note`, `create_nextcloud_note`, `add_to_nextcloud_list`, `check_off_nextcloud_list`, `remove_from_nextcloud_list` |
 
 ### `songid` — song identification
 
@@ -232,6 +244,48 @@ Voice control for lights through the agent (works from Hermes Voice, the car app
   URL/token); the cookie is saved mode 600 at `/opt/data/lights/roku-cookies.json`. Full notes:
   `/opt/data/lights/README.md`.
 
+### `nextcloud_notes` — lists in Nextcloud Notes
+
+Voice management of grocery lists, shopping lists, to-do lists and other Markdown notes in
+[Nextcloud Notes](https://apps.nextcloud.com/apps/notes) (works from Hermes Voice, the car app, Desktop
+or Telegram).
+
+- **Tools**:
+  - `add_to_nextcloud_list{note, items}` — adds items to a checklist note, creating the note if no note
+    with that exact title exists. Items become `- [ ] item` lines; items already on the list are skipped.
+  - `check_off_nextcloud_list{note, items}` — marks matching items done (`- [x] item`); reports items that
+    were already checked.
+  - `remove_from_nextcloud_list{note, items}` — removes matching items from the list.
+  - `list_nextcloud_notes{query?}` / `get_nextcloud_note{note}` — find and read notes.
+  - `create_nextcloud_note{title, content, category?}` — create a non-list Markdown note (refuses to
+    duplicate an existing title).
+- **Matching**: note titles match case-insensitively; items match case-insensitively, exact first and
+  then by a unique whole-word match with singular/plural tolerance (so "egg" finds "eggs (2)", while
+  "milk" does not match "milkshake"). If an item matches several different lines, nothing is changed
+  and the candidates are returned so the agent can ask which one; missing items are reported. Only
+  checklist/bullet lines are managed; checking off a plain bullet converts it to a checked checkbox.
+- **Nextcloud setup**:
+  1. Enable the **Notes** app in Nextcloud (Settings → Apps → Notes, or the app store).
+  2. Create a dedicated **app password** for Hermes in Nextcloud (Settings → Security → Devices &
+     sessions) — don't put your account password on the gateway host.
+  3. On the gateway host, write `/opt/data/notes/config.json` (mode `600`):
+     ```json
+     {"base_url": "https://cloud.example.com", "username": "<nextcloud-user>", "app_password": "<app-password>", "timeout": 15}
+     ```
+     Use your real Nextcloud base URL; `https://` is recommended (a literal private LAN IP over `http://`
+     also works on a trusted network). The plugin reads this file and never prints the password in tool
+     results.
+- **Install / enable**: the plugin lives at `/opt/data/plugins/nextcloud_notes`. Enable it for the default
+  profile with `hermes plugins enable nextcloud_notes`. If Hermes Voice uses another profile (check its
+  **Agent profile** setting), copy the plugin to `/opt/data/profiles/<profile>/plugins/nextcloud_notes`,
+  run `HERMES_HOME=/opt/data/profiles/<profile> hermes plugins enable nextcloud_notes`, and reload the
+  gateway. Then tap **New conversation** once in Hermes Voice so the open conversation picks up the new
+  tools.
+- **Notes app**: items are ordinary Markdown checkboxes, so you can keep using the Notes app on your phone
+  or web to view and tick them as well.
+- **Turn it off / rotate**: disable the plugin with `hermes plugins disable nextcloud_notes`, or revoke the
+  app password in Nextcloud → Settings → Security.
+
 ## Install on GrapheneOS
 
 1. Build or take the signed APK: `dist/hermes-voice-0.6.1.apk` (named `dist/hermes-voice-<version>.apk`; or run
@@ -270,7 +324,10 @@ conversation. The card closes automatically 6 s after an exchange that finished 
 gesture, but not while the text field has the focus or holds a draft.
 
 Examples: *"Set a timer for 10 minutes"*, *"Set an alarm for 6:45 am"*, *"Remind me in an hour to call the
-dentist"*, *"Open Spotify"*, *"Search for a recipe for lentil soup"*, *"Turn off the flashlight"*.
+dentist"*, *"Open Spotify"*, *"Search for a recipe for lentil soup"*, *"Turn off the flashlight"*,
+*"Play the Example Playlist in Plexamp"*, *"Turn off the desk lamp"*, *"Make a grocery list in
+Nextcloud Notes with milk, eggs and bread"*, *"Check off the milk on my grocery list"*, *"Remove
+the bread from my grocery list"*.
 
 In Settings, "Speak replies", "Listen automatically" and "Conversation mode" are saved as soon as you switch them. Changing the server URL
 signs you out, so the app asks first.
@@ -281,7 +338,7 @@ old one stays on the server.
 
 ### Response time
 
-What keeps the wait short (0.5.6):
+What keeps the wait short:
 
 - While you speak, the app refreshes the sign-in if needed, opens the gateway connection and resumes the conversation.
   The prepared connection is checked with a `gateway.ping` (2 s limit) before use; if it is dead, or not ready 3 s
@@ -291,6 +348,9 @@ What keeps the wait short (0.5.6):
 - Spoken turns are marked `voice_turn`, and resuming skips the transcript (`omit_messages`). A gateway too old to know
   either field is asked again without it.
 - Phone replies are spoken as they stream in (see *Voice out*).
+- Live speech-to-text (0.6.1) transcribes while you talk instead of after you stop: with a gateway
+  provider that supports live STT the transcription stage measured under 0.1 s per turn, around 0.6 s
+  faster than the WAV upload; servers without a live provider still use the upload fallback.
 
 Each spoken turn that finishes logs one line with stage durations in ms and no content (`adb logcat -s HermesVoice`;
 the car's line starts with `car turn timing:`, `-1` = the stage did not happen):
@@ -301,10 +361,11 @@ the car's line starts with `car turn timing:`, `-1` = the stage did not happen):
 Starting in **v0.4.0**, Hermes Voice includes a Car App Library templated tile (**Hermes**) so you can talk
 to Hermes from the car screen.
 
-The two screenshots below are from the AARE car screen (AARE's desktop head-unit emulator): left, the Hermes
-tile in *Listening…* with the red **Stop** action while the rail mic is active; right, *Ready* after a spoken
-turn — the **You** row, the **Hermes** reply with its `✓ Timer set · Pasta · 5:00` phone-action line, and
-**Talk**. The bullets below explain how each state is reached.
+The two screenshots below are from the AARE car screen (AARE's desktop head-unit emulator; AARE is an
+independent project licensed GPL-3.0, and the Plexamp icon shown in its rail is a Plex trademark): left,
+the Hermes tile in *Listening…* with the red **Stop** action while the rail mic is active; right, *Ready*
+after a spoken turn — the **You** row, the **Hermes** reply with its `✓ Timer set · Pasta · 5:00`
+phone-action line, and **Talk**. The bullets below explain how each state is reached.
 
 <table>
   <tr>
@@ -322,15 +383,18 @@ turn — the **You** row, the **Hermes** reply with its `✓ Timer set · Pasta 
   car screen** gives hosted apps the phone's microphone, so the whole flow can be tried without a car.
   Verified on a test phone (AARE 1.6.0 preview): the rail mic button opened the tile in *Listening…*, a spoken
   phrase was transcribed correctly and answered, with the Car mic switch off.
-- **Where to find it**: open the car launcher (e.g. **AARE → Apps → Hermes**, **Gearslip → Apps → Hermes**,
-  or **myCar**). With AARE the voice button also opens it directly (see above).
+- **Where to find it**: open the car launcher (e.g. **AARE → Apps → Hermes**,
+  **[Gearslip](https://github.com/twinksoftware/Gearslip) → Apps → Hermes**, or
+  **[myCar](https://github.com/SirioNero/MyCar)**). With AARE the voice button also opens it directly
+  (see above).
 - **Voice input**: tap **Talk** to record (and **Stop** to finish early, or **Talk** while Hermes is speaking
   to barge in; while it is thinking, **Stop** cancels the request but keeps the conversation), or **New chat** to start a fresh conversation.
   - **Car microphone (preferred, v0.4.1)**: when the Car App host lends the car's own microphone through
     the Car App Library (`CarAudioRecord` → `IAppHost.openMicrophone`), the tile records from it — no phone
     microphone, no Settings toggle. Gearslip does once patched with `docs/gearslip-openmicrophone.patch`
     (upstream Gearslip currently returns `null` from `openMicrophone`; the patch pipes its `CarMic` 16 kHz
-    PCM to the app). Google's Android Auto supports the same API natively (for Play-installed apps).
+    PCM to the app; the patch alone is AGPL-3.0-only — see **License**). Google's Android Auto supports the
+    same API natively (for Play-installed apps).
     A host may refuse once, so the app gives up on the car microphone only after two failed attempts in a row, and
     then until the tile is reopened.
   - **Phone microphone (fallback)**: a host that offers no car microphone falls back to the phone's
@@ -502,14 +566,44 @@ export PATH="$JAVA_HOME/bin:$PATH"
 - A pending in-app alarm cannot be listed or cancelled in the app yet (a running in-app timer can, from its notification), and it
   keeps its moment in time when the phone changes time zone.
 - Speech input streams to the gateway (`/api/audio/transcribe-stream`) when its STT provider supports
-  live transcription; otherwise the recorded clip is uploaded and transcribed after you stop speaking.
-- Only spoken turns on the phone stream their speech; typed turns and the car play one clip per reply. Interrupting a
-  reply takes a tap: Hermes does not listen while it speaks.
+  live transcription; otherwise the recorded clip is uploaded and transcribed after you stop speaking. Only
+  spoken turns on the phone use live streaming STT and streamed, barge-in-capable replies; typed turns and
+  the car use the clip upload and one clip per reply (no barge-in).
+- Nextcloud Notes tools manage checklists and bullet lines in the Notes app; they do not expose other
+  Nextcloud apps. Ambiguous list item names are returned for clarification instead of guessed.
 - **Retry** appears only when the request did not reach the agent. If the connection is lost later, Hermes says that the
   request may already have been sent; asking again may carry it out twice.
 - In-app timers follow the phone's wall clock; changing the phone's time shifts them.
 - Opening an app or the dialer moves the phone away from the assistant card; press Back to return to it.
 
+## Credits and trademarks
+
+- **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** — Nous Research. Hermes Voice is an
+  independent project and is not affiliated with or endorsed by Nous Research, Plex, Nextcloud, Google,
+  or the car-host projects named here.
+- **Car hosts** — [AARE](https://github.com/prototux/AARE) (GPL-3.0; the README car screenshots show its
+  UI), [Gearslip](https://github.com/twinksoftware/Gearslip) (AGPL-3.0; see the patch note under
+  **License**), and [myCar](https://github.com/SirioNero/MyCar) (AGPL-3.0).
+- **Media and notes** — [Plexamp](https://www.plex.tv/plexamp/) and Plex are trademarks of Plex, Inc.;
+  Nextcloud and Nextcloud Notes are trademarks of Nextcloud GmbH. Shazam, Genius, Deezer and Spotify are
+  names of their respective owners.
+- **Platforms and services** — Android is a trademark of Google LLC. GrapheneOS, Tailscale, Cloudflare,
+  OpenRouter and other names mentioned here belong to their respective owners; no endorsement or
+  affiliation is implied.
+
+Third-party library and icon credits are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the
+Apache-2.0 license text is at [`docs/licenses/Apache-2.0.txt`](docs/licenses/Apache-2.0.txt).
+
 ## License
 
-This project is MIT-licensed — see [LICENSE](LICENSE) for the full text (copyright (c) 2026 Hermes Voice contributors).
+Hermes Voice is MIT-licensed — see [LICENSE](LICENSE) for the full text (copyright (c) 2026 Hermes Voice contributors).
+
+**Exception — `docs/gearslip-openmicrophone.patch`:** this patch modifies the AGPL-3.0-licensed
+[Gearslip](https://github.com/twinksoftware/Gearslip) project and is licensed under the
+**GNU Affero General Public License v3.0 only (AGPL-3.0-only)**, with upstream copyright
+© 2026 Twink Software LLC and contributors. The full license text is in
+[`docs/licenses/AGPL-3.0.txt`](docs/licenses/AGPL-3.0.txt); see
+[`docs/licenses/README.md`](docs/licenses/README.md) for the scope of the exception. Everything
+else in this repository remains MIT-licensed.
+
+Third-party components are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

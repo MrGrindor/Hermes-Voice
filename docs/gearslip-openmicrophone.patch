@@ -1,3 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Twink Software LLC and contributors (Gearslip)
+# Modifications Copyright (C) 2026 Hermes Voice contributors
+#
+# This file is a patch against Gearslip (https://github.com/twinksoftware/Gearslip),
+# modifying CarAppConnection.kt and CarPreviewActivity.kt (2026-12-28).
+# It is licensed under the GNU Affero General Public License v3.0 only
+# (AGPL-3.0-only); see docs/licenses/AGPL-3.0.txt. Everything else in this
+# repository is MIT-licensed.
 --- a/gearslip/src/main/java/app/seb3thehacker/gearslip/host/CarAppConnection.kt
 +++ b/gearslip/src/main/java/app/seb3thehacker/gearslip/host/CarAppConnection.kt
 @@ -14,6 +14,7 @@

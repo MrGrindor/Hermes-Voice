@@ -1,0 +1,59 @@
+# Third-party notices
+
+Hermes Voice is MIT-licensed (see [LICENSE](LICENSE)), except
+`docs/gearslip-openmicrophone.patch`, which is AGPL-3.0-only (see
+[`docs/licenses/AGPL-3.0.txt`](docs/licenses/AGPL-3.0.txt)). This file lists the third-party
+components used by the app and source tree, with attribution and license details.
+
+## Bundled runtime libraries (in the Android app)
+
+The app bundles the following open-source libraries. Unless noted otherwise they are licensed
+under the **Apache License, Version 2.0** (full text:
+[`docs/licenses/Apache-2.0.txt`](docs/licenses/Apache-2.0.txt)).
+
+- **AndroidX libraries** — © The Android Open Source Project, Apache-2.0:
+  - `androidx.core:core-ktx` 1.15.0 and its transitive AndroidX libraries
+    (annotation, collection, concurrent-futures, interpolator, lifecycle, profileinstaller,
+    startup, tracing, versionedparcelable)
+  - `androidx.lifecycle` 2.8.7 (runtime, runtime-compose, viewmodel-compose)
+  - `androidx.activity:activity-compose` 1.9.3
+  - AndroidX Compose BOM 2024.12.01 (UI, UI graphics, foundation, runtime)
+  - `androidx.compose.material3:material3` (version from the Compose BOM)
+  - `androidx.compose.material:material-icons-core` — Material Icons are © Google LLC,
+    Apache-2.0
+  - `androidx.car.app:app` and `androidx.car.app:app-projected` 1.8.0
+- **Kotlin and kotlinx.coroutines** — Kotlin stdlib 2.1.20 and kotlinx.coroutines 1.9.0,
+  © JetBrains s.r.o. and contributors, Apache-2.0.
+- **OkHttp and Okio** — OkHttp 4.12.0 and its Okio dependency, © Square, Inc., Apache-2.0.
+- **Gradle wrapper** — `gradlew`, `gradlew.bat` and `gradle/wrapper/gradle-wrapper.jar`
+  (Gradle 8.11.1), © Gradle, Inc. and contributors, Apache-2.0.
+
+## Assets and icons
+
+- The launcher artwork (`app/src/main/res/drawable/ic_launcher_*`, `mipmap-anydpi-v26/`),
+  `docs/logo.svg`, `docs/logo.png`, `docs/banner.svg`, `docs/banner.png`, and the Hermes Voice
+  UI screenshots are original Hermes Voice artwork.
+- The vector drawables `ic_car_mic.xml`, `ic_car_stop.xml`, `ic_car_new_chat.xml`,
+  `ic_song_id.xml` and `ic_stat_voice.xml` use Google Material Icons path data,
+  © Google LLC, Apache-2.0.
+- The two car screenshots in `docs/screenshots/` show the AARE car host UI
+  ([AARE](https://github.com/prototux/AARE), GPL-3.0) and include the Plexamp icon
+  (Plexamp and Plex are trademarks of Plex, Inc.). See the README for credits.
+
+## Build and test tooling (not shipped in the app)
+
+- **JUnit** 4.13.2 — Eclipse Public License 1.0.
+- **kotlinx-coroutines-test** 1.9.0 — Apache-2.0.
+- **org.json:json** 20260814 — JSON.org license; test classpath only (the app uses Android's
+  platform `org.json`).
+- **Android Gradle Plugin** 8.7.3 and **Kotlin Gradle plugin** 2.0.21 — Apache-2.0.
+- **shazamio** 0.9.0 — installed at runtime by `host/songid/install.sh` into a host-side
+  Python venv; it is not bundled in this repository or the APK. See its upstream distribution
+  for its license.
+
+## Patch file
+
+- `docs/gearslip-openmicrophone.patch` is derived from
+  [Gearslip](https://github.com/twinksoftware/Gearslip), © 2026 Twink Software LLC and
+  contributors, and is licensed under **AGPL-3.0-only**; see
+  [`docs/licenses/AGPL-3.0.txt`](docs/licenses/AGPL-3.0.txt).

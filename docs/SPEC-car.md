@@ -244,7 +244,9 @@ Two microphone paths, tried in this order (v0.4.1):
 
 Gearslip upstream returns `null` from `openMicrophone`; `docs/gearslip-openmicrophone.patch` implements
 it there (piping `audio/CarMic.kt`'s PCM into a pipe and handing the read end to the app) plus a
-debug-harness tone hook (`CarPreviewActivity --ez fakemic true`). Tested on a test phone: with the patched
+debug-harness tone hook (`CarPreviewActivity --ez fakemic true`). The patch is derived from Gearslip's
+AGPL-3.0 source, so that file alone is licensed AGPL-3.0-only; see `docs/licenses/AGPL-3.0.txt`.
+Tested on a test phone: with the patched
 host the tile records from the car-mic pipe with the Car mic toggle **off**; with the unpatched host it
 falls back to the *Car mic off* hint. The real car microphone itself still needs a car test.
 
