@@ -22,6 +22,11 @@ under the **Apache License, Version 2.0** (full text:
   - `androidx.compose.material:material-icons-core` — Material Icons are © Google LLC,
     Apache-2.0
   - `androidx.car.app:app` and `androidx.car.app:app-projected` 1.8.0
+- **AndroidX Media3** — `androidx.media3:media3-session` 1.5.1 and its transitive AndroidX Media3
+  modules (`media3-common`, `media3-database`, `media3-datasource`), © The Android Open Source
+  Project, Apache-2.0.
+- **Guava** — `com.google.guava:guava` 33.3.1-android (ListenableFuture etc., pulled in
+  transitively by Media3), © The Guava Authors, Apache-2.0.
 - **Kotlin and kotlinx.coroutines** — Kotlin stdlib 2.1.20 and kotlinx.coroutines 1.9.0,
   © JetBrains s.r.o. and contributors, Apache-2.0.
 - **OkHttp and Okio** — OkHttp 4.12.0 and its Okio dependency, © Square, Inc., Apache-2.0.

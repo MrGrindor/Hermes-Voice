@@ -24,8 +24,8 @@ android {
         // GrapheneOS supports recent Pixels only; 28 keeps older AOSP phones working too.
         minSdk = 28
         targetSdk = 35
-        versionCode = 28
-        versionName = "0.6.2"
+        versionCode = 29
+        versionName = "0.6.3"
     }
 
     signingConfigs {
@@ -82,6 +82,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.androidx.car.app)
     implementation(libs.androidx.car.app.projected)
+    implementation(libs.androidx.media3.session)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

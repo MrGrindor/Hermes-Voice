@@ -47,6 +47,8 @@
         <intent>
             <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
         </intent>
+        <!-- To bind Plexamp's media library service for play_playlist -->
+        <package android:name="tv.plex.labs.plexamp" />
     </queries>
 
     <application

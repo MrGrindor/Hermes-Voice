@@ -16,6 +16,10 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
 
 **Latest additions**
 
+- **Playlist names that collide with song titles (0.6.3)** — `play_playlist` now asks Plexamp's
+  media library for the playlist with the exact name and plays it directly, so "play my playlist
+  named general" plays your General playlist instead of the track "The General Lee"; the old search
+  is kept as fallback.
 - **Plexamp from the car without a tap (0.6.2)** — `play_playlist` now launches Plexamp directly
   from the car screen when **Display over other apps** is allowed for Hermes Voice (the same permission
   used for Clock launches); without it, the tap-to-run notification fallback remains.
@@ -291,11 +295,11 @@ or Telegram).
 
 ## Install on GrapheneOS
 
-1. Build or take the signed APK: `dist/hermes-voice-0.6.2.apk` (named `dist/hermes-voice-<version>.apk`; or run
+1. Build or take the signed APK: `dist/hermes-voice-0.6.3.apk` (named `dist/hermes-voice-<version>.apk`; or run
    `./gradlew :app:assembleRelease`).
 2. Install it — either
    ```bash
-   adb install -r dist/hermes-voice-0.6.2.apk
+   adb install -r dist/hermes-voice-0.6.3.apk
    ```
    or copy the APK to the phone and open it (GrapheneOS lets you install sideloaded APKs from Files).
 3. Make it the default assistant: **Settings → Apps → Default apps → Digital assistant app → Hermes Voice**.

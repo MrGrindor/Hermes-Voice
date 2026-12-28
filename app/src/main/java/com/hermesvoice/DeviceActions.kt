@@ -15,6 +15,7 @@ import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Log
 import android.view.KeyEvent
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -115,7 +116,7 @@ internal object ReminderTime {
 /** Runs [actions] one after the other; once the turn is cancelled the remaining ones do not run. */
 internal suspend fun executeInOrder(
     actions: List<DeviceAction>,
-    execute: (DeviceAction) -> ActionResult,
+    execute: suspend (DeviceAction) -> ActionResult,
 ): List<ActionResult> = actions.map { action ->
     currentCoroutineContext().ensureActive()
     execute(action)
@@ -133,7 +134,7 @@ class DeviceActions(context: Context) {
         executeInOrder(actions) { execute(it, userText) }
 
     /** [userText] is what the user actually said; it gates destructive actions. */
-    fun execute(action: DeviceAction, userText: String): ActionResult {
+    suspend fun execute(action: DeviceAction, userText: String): ActionResult {
         val shownType = Reminders.clampText(action.type)
         return try {
             when (action.type) {
@@ -151,7 +152,8 @@ class DeviceActions(context: Context) {
             }
         } catch (_: ActivityNotFoundException) {
             notDone("No app found for $shownType")
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            rethrowIfCancelled(e)
             notDone("Couldn't run $shownType")
         }
     }
@@ -438,14 +440,22 @@ class DeviceActions(context: Context) {
     }
 
     /**
-     * Plexamp search-and-play of a playlist/song/artist by name: Plexamp picks by name, so [name]
-     * is passed as the user said it (without the word "playlist"). Launched through
-     * [ActivityLaunch]; with "Display over other apps" granted this launches directly from the
-     * car/background as well (no notification tap), otherwise the normal tap-to-run rules apply.
+     * Plays the Plexamp playlist called exactly as the user said (without the word "playlist"),
+     * through Plexamp's media library, which works from the background too.
+     *
+     * Without such a playlist, or when that fails, Plexamp's own search-and-play gets the name and
+     * plays its first hit (song, album or artist). That is launched through [ActivityLaunch]; with
+     * "Display over other apps" granted this launches directly from the car/background as well (no
+     * notification tap), otherwise the normal tap-to-run rules apply.
      */
-    private fun playPlaylist(action: DeviceAction): ActionResult {
+    private suspend fun playPlaylist(action: DeviceAction): ActionResult {
         val name = clampedArg(action, "name")
         if (name.isEmpty()) return notDone("Unsupported: play_playlist")
+        val playing = "Playing $name · Plexamp"
+
+        val outcome = PlaylistPlayer.play(name, PlexampSession(appContext))
+        Log.i(LOG_TAG, outcome.describeForLog())
+        if (outcome.fallback == null) return done(playing)
 
         val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
             .setPackage(PLEXAMP_PACKAGE)
@@ -456,7 +466,7 @@ class DeviceActions(context: Context) {
             intent,
             LaunchTexts(
                 task = "play \"$name\" in Plexamp",
-                done = "Playing $name · Plexamp",
+                done = playing,
                 failed = "Plexamp isn't installed",
             ),
             allowOverlay = true,
@@ -465,9 +475,6 @@ class DeviceActions(context: Context) {
 
     companion object {
         private val PHONE_PATTERN = Regex("^[+0-9\\s\\-()]+$")
-
-        /** Plexamp's package, the only app `play_playlist` targets. */
-        private const val PLEXAMP_PACKAGE = "tv.plex.labs.plexamp"
 
         private const val CLOCK_APP_HINT = " · allow \"Display over other apps\" to use Clock"
 
