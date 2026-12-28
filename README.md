@@ -16,6 +16,9 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
 
 **Latest additions**
 
+- **Plexamp from the car without a tap (0.6.2)** — `play_playlist` now launches Plexamp directly
+  from the car screen when **Display over other apps** is allowed for Hermes Voice (the same permission
+  used for Clock launches); without it, the tap-to-run notification fallback remains.
 - **Live speech-to-text (0.6.1)** — spoken turns stream 16 kHz mono audio to the gateway's
   `/api/audio/transcribe-stream` while you talk, so the transcript is ready when you stop. Needs a
   gateway STT provider with a live wire (for example the OpenRouter realtime provider); otherwise
@@ -288,11 +291,11 @@ or Telegram).
 
 ## Install on GrapheneOS
 
-1. Build or take the signed APK: `dist/hermes-voice-0.6.1.apk` (named `dist/hermes-voice-<version>.apk`; or run
+1. Build or take the signed APK: `dist/hermes-voice-0.6.2.apk` (named `dist/hermes-voice-<version>.apk`; or run
    `./gradlew :app:assembleRelease`).
 2. Install it — either
    ```bash
-   adb install -r dist/hermes-voice-0.6.1.apk
+   adb install -r dist/hermes-voice-0.6.2.apk
    ```
    or copy the APK to the phone and open it (GrapheneOS lets you install sideloaded APKs from Files).
 3. Make it the default assistant: **Settings → Apps → Default apps → Digital assistant app → Hermes Voice**.
