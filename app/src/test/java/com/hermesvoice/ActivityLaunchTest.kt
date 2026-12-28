@@ -68,6 +68,27 @@ class ActivityLaunchTest {
     }
 
     @Test
+    fun plexampMayLaunchFromTheBackgroundWithTheOverlayPermission() {
+        assertTrue(launchAllowedFromHere(visible = false, allowOverlay = true, canDrawOverlays = true))
+    }
+
+    @Test
+    fun plexampMayNotLaunchFromTheBackgroundWithoutTheOverlayPermission() {
+        assertFalse(launchAllowedFromHere(visible = false, allowOverlay = true, canDrawOverlays = false))
+    }
+
+    @Test
+    fun otherActionsStillNeedTheScreenEvenWithTheOverlayPermission() {
+        assertFalse(launchAllowedFromHere(visible = false, allowOverlay = false, canDrawOverlays = true))
+    }
+
+    @Test
+    fun aVisibleAppMayLaunchWithOrWithoutTheOverlayPermission() {
+        assertTrue(launchAllowedFromHere(visible = true, allowOverlay = true, canDrawOverlays = false))
+        assertTrue(launchAllowedFromHere(visible = true, allowOverlay = false, canDrawOverlays = false))
+    }
+
+    @Test
     fun onlyTheSystemChooserOrNothingCountsAsChooser() {
         for (pkg in listOf(null, "", "android", "com.android.internal.app")) {
             assertTrue("$pkg", isChooserPackage(pkg))

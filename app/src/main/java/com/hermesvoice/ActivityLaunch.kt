@@ -9,6 +9,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -86,6 +87,17 @@ internal fun launchOrOffer(
 internal fun clockLaunchAllowed(visible: Boolean, canDrawOverlays: Boolean): Boolean = visible || canDrawOverlays
 
 /**
+ * Whether Android lets us start another app: from the screen, or from the background when the
+ * caller opted in and "Display over other apps" is granted (Plexamp playback from the car).
+ * A blocked launch does not throw, so this has to be known beforehand.
+ */
+internal fun launchAllowedFromHere(
+    visible: Boolean,
+    allowOverlay: Boolean,
+    canDrawOverlays: Boolean,
+): Boolean = visible || (allowOverlay && canDrawOverlays)
+
+/**
  * Whether [pkg], the package an implicit intent resolved to, is the system's "Open with" chooser (or
  * nothing at all) rather than an app that handles the intent.
  */
@@ -103,11 +115,20 @@ internal object ActivityLaunch {
     private const val NOTIFICATION_TAG_PREFIX = "phone_action_"
     private val notificationCounter = AtomicInteger()
 
-    fun run(context: Context, intent: Intent, texts: LaunchTexts): ActionResult {
+    fun run(
+        context: Context,
+        intent: Intent,
+        texts: LaunchTexts,
+        allowOverlay: Boolean = false,
+    ): ActionResult {
         if (intent.resolveActivity(context.packageManager) == null) return ActionResult(texts.failed, false)
         return launchOrOffer(
             texts,
-            visible = AppVisibility.visible,
+            visible = launchAllowedFromHere(
+                visible = AppVisibility.visible,
+                allowOverlay = allowOverlay,
+                canDrawOverlays = allowOverlay && Settings.canDrawOverlays(context),
+            ),
             launch = { start(context, intent) },
             offer = { postTapToRun(context, intent, "Tap to ${texts.task}") },
         )

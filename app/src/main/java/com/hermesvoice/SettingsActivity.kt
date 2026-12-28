@@ -1024,14 +1024,14 @@ private fun ClockAppSection(canDrawOverlays: Boolean, onAllow: () -> Unit) {
             color = MaterialTheme.colorScheme.onBackground,
         )
         Text(
-            text = "Timers and alarms go to your Clock app when it is available; otherwise Hermes Voice keeps its own timer. From the car, Android also needs \"Display over other apps\" for Hermes Voice.",
+            text = "Timers and alarms go to your Clock app when it is available; otherwise Hermes Voice keeps its own timer. From the car, Android also needs \"Display over other apps\" for Hermes Voice to open the Clock app and to play a Plexamp playlist without tapping a notification.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(modifier = Modifier.height(8.dp))
         if (canDrawOverlays) {
             Text(
-                text = "Allowed — car timers use the Clock app",
+                text = "Allowed — car timers and Plexamp launches work",
                 style = MaterialTheme.typography.bodyMedium,
                 color = ConnectedGreen,
             )

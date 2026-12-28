@@ -440,7 +440,8 @@ class DeviceActions(context: Context) {
     /**
      * Plexamp search-and-play of a playlist/song/artist by name: Plexamp picks by name, so [name]
      * is passed as the user said it (without the word "playlist"). Launched through
-     * [ActivityLaunch] like open_app, so the background tap-to-run rules apply unchanged.
+     * [ActivityLaunch]; with "Display over other apps" granted this launches directly from the
+     * car/background as well (no notification tap), otherwise the normal tap-to-run rules apply.
      */
     private fun playPlaylist(action: DeviceAction): ActionResult {
         val name = clampedArg(action, "name")
@@ -458,6 +459,7 @@ class DeviceActions(context: Context) {
                 done = "Playing $name · Plexamp",
                 failed = "Plexamp isn't installed",
             ),
+            allowOverlay = true,
         )
     }
 
