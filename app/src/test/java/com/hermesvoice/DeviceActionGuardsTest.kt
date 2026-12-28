@@ -40,6 +40,45 @@ class DeviceActionGuardsTest {
     }
 
     @Test
+    fun rejectsNegatedCancelRequests() {
+        for (text in listOf(
+            "don't cancel my reminders",
+            "never clear my reminders",
+            "do not delete my reminders",
+            "Don't cancel my reminders!",
+            "Do NOT delete my reminders",
+            "please never wipe my reminders",
+        )) {
+            assertFalse(text, DeviceActionGuards.isExplicitCancelRequest(text))
+        }
+    }
+
+    @Test
+    fun rejectsInterrogativeCancelRequests() {
+        for (text in listOf(
+            "should I cancel my reminders?",
+            "can you cancel my reminders?",
+            "could you clear my reminders?",
+            "would you delete my reminders?",
+            "should we wipe all my reminders?",
+        )) {
+            assertFalse(text, DeviceActionGuards.isExplicitCancelRequest(text))
+        }
+    }
+
+    @Test
+    fun stillAcceptsPlainCancelRequests() {
+        for (text in listOf(
+            "cancel my reminders",
+            "clear all my reminders",
+            "please delete my reminders",
+            "wipe reminders",
+        )) {
+            assertTrue(text, DeviceActionGuards.isExplicitCancelRequest(text))
+        }
+    }
+
+    @Test
     fun likePatternTakesTheNameLiterally() {
         assertEquals("Anna O'Neil", escapeLike("Anna O'Neil"))
         assertEquals("100\\% a\\_b\\\\c", escapeLike("100% a_b\\c"))

@@ -113,8 +113,14 @@ async def identify(req: IdentifyRequest):
             data_url = req.data_url.strip()
             if not data_url.startswith("data:") or ";base64," not in data_url:
                 raise HTTPException(400, "Invalid song identification request")
+            encoded = data_url.split(";base64,", 1)[1]
+            # Reject before decoding: an encoded payload longer than the base64 form of
+            # MAX_CLIP_BYTES can only decode to more than MAX_CLIP_BYTES. The post-decode
+            # check below stays as a second guard.
+            if len(encoded) > 4 * ((MAX_CLIP_BYTES + 2) // 3):
+                raise HTTPException(413, "Song clip is too large")
             try:
-                raw = base64.b64decode(data_url.split(";base64,", 1)[1], validate=True)
+                raw = base64.b64decode(encoded, validate=True)
             except (binascii.Error, ValueError):
                 raise HTTPException(400, "Invalid song identification request")
             if not raw:

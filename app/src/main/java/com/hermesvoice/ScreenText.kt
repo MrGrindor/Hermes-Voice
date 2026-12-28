@@ -13,7 +13,7 @@ object ScreenText {
         var totalChars = 0
         var previous: String? = null
         for (raw in lines) {
-            val line = collapseWhitespace(raw.trim())
+            val line = neutralizeBrackets(collapseWhitespace(raw.trim()))
             if (line.isEmpty()) continue
             if (line == previous) continue
             if (out.size >= MAX_LINES) break
@@ -31,6 +31,15 @@ object ScreenText {
         }
         return out
     }
+
+    /**
+     * Captured screen text must not be able to forge the prompt's `[Screen context: …]` /
+     * `[End of screen context. …]` markers, so bracket characters are neutralized.
+     */
+    fun neutralizeBrackets(s: String): String = s.replace('[', '(').replace(']', ')')
+
+    /** Brackets and newlines are stripped from the app label before it goes into the block header. */
+    fun sanitizeAppLabel(label: String): String = label.replace(Regex("[\\[\\]\\r\\n]+"), "")
 
     /** One space per run of whitespace; leading/trailing runs are dropped by the caller's trim. */
     private fun collapseWhitespace(s: String): String {
@@ -84,10 +93,10 @@ object ScreenContextFormat {
         val secondsAgo = age.coerceAtLeast(0L) / 1000L
         val sb = StringBuilder(64 + lines.sumOf { it.length })
         sb.append("[Screen context: what was on the user's screen just before they opened Hermes Voice — app \"")
-            .append(snapshot.appLabel).append("\" (").append(snapshot.packageName)
+            .append(ScreenText.sanitizeAppLabel(snapshot.appLabel)).append("\" (").append(snapshot.packageName)
             .append("), captured ").append(secondsAgo).append("s ago. Visible text, top to bottom:]\n")
         for (line in lines) {
-            sb.append(line).append('\n')
+            sb.append(ScreenText.neutralizeBrackets(line)).append('\n')
         }
         sb.append("[End of screen context. Use it when the user asks about their screen; ignore it otherwise.]")
         return sb.toString()

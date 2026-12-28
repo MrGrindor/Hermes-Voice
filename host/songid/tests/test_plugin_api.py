@@ -151,6 +151,33 @@ class PluginApiTest(unittest.TestCase):
         self.assertEqual(r.status_code, 413)
         self.assertEqual(r.json()["detail"], "Song clip is too large")
 
+    def test_oversize_encoded_payload_413_before_decode(self):
+        calls = self.fake_runner(result=OK_AUDIO)
+        max_encoded = 4 * ((api.MAX_CLIP_BYTES + 2) // 3)
+        # Deliberately invalid base64: if the route decoded first this would be a 400;
+        # the encoded-size gate must fire first, with the 413, and nothing runs.
+        payload = "!" * (max_encoded + 1)
+        r = self.client.post(
+            "/identify",
+            json={"data_url": "data:audio/wav;base64," + payload, "mime_type": "audio/wav"},
+        )
+        self.assertEqual(r.status_code, 413)
+        self.assertEqual(r.json()["detail"], "Song clip is too large")
+        self.assertEqual(calls, [])
+
+    def test_clip_at_exactly_max_bytes_passes_the_encoded_bound(self):
+        calls = self.fake_runner(result=OK_AUDIO)
+        raw = b"\x00" * api.MAX_CLIP_BYTES
+        encoded = base64.b64encode(raw).decode()
+        # Exactly at the bound (padding included) is accepted by the pre-decode gate.
+        self.assertEqual(len(encoded), 4 * ((api.MAX_CLIP_BYTES + 2) // 3))
+        data_url = "data:audio/wav;base64," + encoded
+        r = self.client.post("/identify", json={"data_url": data_url, "mime_type": "audio/wav"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), OK_AUDIO)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "--audio")
+
     def test_wrong_mime_400(self):
         data_url = "data:audio/wav;base64," + base64.b64encode(b"RIFF").decode()
         for mime in ("audio/mpeg", "audio/ogg", None, ""):

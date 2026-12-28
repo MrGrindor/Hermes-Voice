@@ -174,11 +174,9 @@ internal class TranscribeStream internal constructor(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            val json = try {
-                JSONObject(text)
-            } catch (_: Exception) {
-                return
-            }
+            // parseJsonOrNull also catches StackOverflowError from deeply nested frames;
+            // a bad frame is ignored so finish() still falls back to Unavailable.
+            val json = parseJsonOrNull(text) ?: return
             when (json.optString("type")) {
                 "final" -> result.complete(TranscribeOutcome.Transcript(json.optString("transcript")))
                 "error" -> fail()

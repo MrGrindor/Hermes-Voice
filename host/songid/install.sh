@@ -7,12 +7,14 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 DEST=${SONGID_HOME:-/opt/data/tools/songid}
 PLUGINS=${HERMES_PLUGINS_DIR:-/opt/data/plugins}
 
-# Helper CLI + its own venv (the only host Python dep: shazamio==0.9.0).
+# Helper CLI + its own venv (host Python deps: shazamio==0.9.0 + transitive deps,
+# hash-pinned in requirements.txt; install verifies every artifact's sha256).
 mkdir -p "$DEST"
 if [ ! -d "$DEST/venv" ]; then
   python3 -m venv "$DEST/venv"
 fi
-"$DEST/venv/bin/pip" install --quiet --upgrade 'shazamio==0.9.0'
+cp "$HERE/requirements.txt" "$DEST/requirements.txt"
+"$DEST/venv/bin/pip" install --quiet --require-hashes -r "$DEST/requirements.txt"
 
 cp "$HERE/songid.py" "$DEST/songid.py"
 chmod 0755 "$DEST/songid.py"

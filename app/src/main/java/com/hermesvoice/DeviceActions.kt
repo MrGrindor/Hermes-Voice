@@ -44,11 +44,63 @@ object DeviceActionGuards {
     /** What follows is the content of a new reminder, not a request to cancel. */
     private val NEW_REMINDER = Regex("\\b(?:remind\\s+me|reminders?\\s+to)\\b", RegexOption.IGNORE_CASE)
 
+    /** Negators that turn the cancel verb into a refusal: "don't cancel", "do not delete", "never clear". */
+    private val NEGATOR = Regex(
+        "\\b(?:do\\s*n[o']?t|don't|dont|never|no)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Interrogative words that turn the cancel verb into a question: "should I cancel", "can you clear". */
+    private val INTERROGATIVE = Regex(
+        "\\b(?:is|are|can|could|should|would|will|do|does|did|what|when|why|how)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Words allowed between an interrogative and the cancel verb ("can you …", "should we …"). */
+    private val SUBJECT_WORDS = setOf(
+        "i", "you", "he", "she", "it", "we", "they", "me", "us", "them",
+        "my", "our", "your", "their", "this", "that", "these", "those",
+        "there", "here", "all", "everything", "something", "anything", "one",
+    )
+
+    /** Filler words allowed between a negator and the cancel verb. */
+    private val FILLER_WORDS = setOf(
+        "please", "just", "now", "really", "still", "even", "only",
+        "maybe", "perhaps", "actually", "simply", "again", "also",
+    )
+
+    private val WORD = Regex("[\\p{L}\\p{N}'’-]+")
+
+    /** How many words may sit between a negator/interrogative and the cancel verb. */
+    private const val MAX_GAP_WORDS = 3
+
     /** Whether [text] asks to cancel reminders, rather than to be reminded to cancel something. */
     fun isExplicitCancelRequest(text: String): Boolean {
         val request = CANCEL_REMINDERS.find(text) ?: return false
-        return !NEW_REMINDER.containsMatchIn(text.substring(0, request.range.first))
+        val prefix = text.substring(0, request.range.first)
+        if (NEW_REMINDER.containsMatchIn(prefix)) return false
+        if (hasNegatedVerb(prefix)) return false
+        if (hasInterrogativeVerb(prefix)) return false
+        return true
     }
+
+    /** True when a negator sits, within a small window of filler words, right before the cancel verb. */
+    private fun hasNegatedVerb(prefix: String): Boolean =
+        NEGATOR.findAll(prefix).any { negator ->
+            val gap = gapWords(prefix, negator.range.last + 1)
+            gap.size <= MAX_GAP_WORDS && gap.all { it in FILLER_WORDS }
+        }
+
+    /** True when an interrogative word sits, with only subject words in between, right before the cancel verb. */
+    private fun hasInterrogativeVerb(prefix: String): Boolean =
+        INTERROGATIVE.findAll(prefix).any { question ->
+            val gap = gapWords(prefix, question.range.last + 1)
+            gap.size <= MAX_GAP_WORDS && gap.all { it in SUBJECT_WORDS }
+        }
+
+    /** Lowercased words between [from] and the end of [prefix]. */
+    private fun gapWords(prefix: String, from: Int): List<String> =
+        WORD.findAll(prefix.substring(from)).map { it.value.lowercase() }.toList()
 }
 
 /** [text] as a literal inside an SQL `LIKE ? ESCAPE '\'` pattern. */

@@ -132,6 +132,31 @@ class TranscribeStreamTest {
     }
 
     @Test
+    fun deeplyNestedFrameIsIgnoredAndStreamStillWorks() = runBlocking {
+        val fake = FakeSocket()
+        val stream = TranscribeStream("wss://example/x", fake)
+        assertTrue(stream.start())
+        // Deeply nested JSON overflows the recursive parser (StackOverflowError); the
+        // frame must be ignored, never crash the listener.
+        fake.message("[".repeat(100_000) + "]".repeat(100_000))
+        fake.message("{\"a\":" + "{\"b\":".repeat(50_000) + "1" + "}".repeat(50_000) + "}")
+        fake.message("this is not json")
+        // The stream is still alive and a later final transcript still arrives.
+        fake.message(JSONObject().put("type", "final").put("transcript", "still alive").toString())
+        assertEquals(TranscribeOutcome.Transcript("still alive"), withTimeout(1_000) { stream.finish() })
+    }
+
+    @Test
+    fun deeplyNestedFrameThenNoFinalFallsBack() = runBlocking {
+        val fake = FakeSocket()
+        val stream = TranscribeStream("wss://example/x", fake, openTimeoutMs = 50L, finalTimeoutMs = 50L)
+        assertTrue(stream.start())
+        fake.message("[".repeat(100_000) + "]".repeat(100_000))
+        fake.message("{\"a\":" + "{\"b\":".repeat(50_000) + "1" + "}".repeat(50_000) + "}")
+        assertEquals(TranscribeOutcome.Unavailable, withTimeout(1_000) { stream.finish() })
+    }
+
+    @Test
     fun openFailureReturnsNull() {
         val stream = TranscribeStream("wss://example/x", FakeSocket(failNew = IOException("no route")))
         assertFalse(stream.start())

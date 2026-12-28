@@ -16,6 +16,12 @@ and all intelligence, speech-to-text, text-to-speech and memory stay on your Her
 
 **Latest additions**
 
+- **New in 0.6.4 — security review fixes** — pinned GitHub Actions SHAs with least-privilege
+  workflow permissions (`contents: read`, no credential persistence); pinned Gradle wrapper
+  SHA-256 checksum; hash-pinned `songid` plugin requirements; a safer `cancel_reminders`
+  confirmation gate (negations and questions rejected); screen-context delimiter hardening;
+  a pre-decode size limit on the songid `/identify` route; and a fix for a deep-nesting JSON
+  crash in the transcribe stream.
 - **Playlist names that collide with song titles (0.6.3)** — `play_playlist` now asks Plexamp's
   media library for the playlist with the exact name and plays it directly, so "play my playlist
   named general" plays your General playlist instead of the track "The General Lee"; the old search
