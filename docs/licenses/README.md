@@ -8,5 +8,7 @@
 - `Apache-2.0.txt` — Apache License, Version 2.0, for the third-party runtime libraries and
   Material Icons listed in [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md). It does
   not change the license of Hermes Voice's own code.
+- `MIT.txt` — MIT License, for `org.checkerframework:checker-qual` (a transitive dependency of
+  Guava, listed in [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)).
 - All other code and documentation in this repository is MIT-licensed; see the root
   [`LICENSE`](../../LICENSE).
