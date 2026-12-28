@@ -22,13 +22,33 @@ under the **Apache License, Version 2.0** (full text:
   - `androidx.compose.material:material-icons-core` — Material Icons are © Google LLC,
     Apache-2.0
   - `androidx.car.app:app` and `androidx.car.app:app-projected` 1.8.0
+  - Other transitive AndroidX libraries: arch.core 2.2.0, autofill 1.0.0, Compose animation and
+    material-ripple 1.7.6, customview-poolingcontainer 1.0.0, emoji2 1.3.0, exifinterface 1.3.6,
+    graphics-path 1.0.1, media 1.7.0, savedstate 1.2.1
 - **AndroidX Media3** — `androidx.media3:media3-session` 1.5.1 and its transitive AndroidX Media3
   modules (`media3-common`, `media3-database`, `media3-datasource`), © The Android Open Source
   Project, Apache-2.0.
 - **Guava** — `com.google.guava:guava` 33.3.1-android (ListenableFuture etc., pulled in
   transitively by Media3), © The Guava Authors, Apache-2.0.
+- **Guava's transitive dependencies**:
+  - `com.google.guava:failureaccess` 1.0.2 — © The Guava Authors, Apache-2.0.
+  - `com.google.guava:listenablefuture` 9999.0-empty-to-avoid-conflict-with-guava — an empty
+    placeholder jar (no classes) from the Guava project, Apache-2.0.
+  - `com.google.errorprone:error_prone_annotations` 2.28.0 — © The Error Prone Authors,
+    Apache-2.0.
+  - `com.google.j2objc:j2objc-annotations` 3.0.0 — © Google Inc., Apache-2.0.
+  - `com.google.code.findbugs:jsr305` 3.0.2 — from the FindBugs project (the artifact names no
+    overall copyright holder), Apache-2.0. Its `javax.annotation.concurrent` annotations are
+    © 2005 Brian Goetz (<http://www.jcip.net>), licensed under the
+    [Creative Commons Attribution License 2.5](http://creativecommons.org/licenses/by/2.5).
+  - `org.checkerframework:checker-qual` 3.43.0 — © 2004-present by the Checker Framework
+    developers, **MIT License** (full text: [`docs/licenses/MIT.txt`](docs/licenses/MIT.txt)).
+- **JSpecify** — `org.jspecify:jspecify` 1.0.0 (pulled in transitively by `androidx.car.app`),
+  © The JSpecify Authors, Apache-2.0.
 - **Kotlin and kotlinx.coroutines** — Kotlin stdlib 2.1.20 and kotlinx.coroutines 1.9.0,
   © JetBrains s.r.o. and contributors, Apache-2.0.
+- **JetBrains Java annotations** — `org.jetbrains:annotations` 23.0.0 (pulled in transitively by
+  kotlinx.coroutines), © JetBrains s.r.o., Apache-2.0.
 - **OkHttp and Okio** — OkHttp 4.12.0 and its Okio dependency, © Square, Inc., Apache-2.0.
 - **Gradle wrapper** — `gradlew`, `gradlew.bat` and `gradle/wrapper/gradle-wrapper.jar`
   (Gradle 8.11.1), © Gradle, Inc. and contributors, Apache-2.0.
