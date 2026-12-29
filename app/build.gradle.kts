@@ -25,7 +25,7 @@ android {
         minSdk = 28
         targetSdk = 35
         versionCode = 30
-        versionName = "0.6.4"
+        versionName = "0.6.4-grindor.1"
     }
 
     signingConfigs {

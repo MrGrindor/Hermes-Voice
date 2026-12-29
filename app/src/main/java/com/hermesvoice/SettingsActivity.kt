@@ -155,6 +155,7 @@ private fun SettingsScreen(
     var speakReplies by remember { mutableStateOf(settingsStore.speakReplies) }
     var autoListen by remember { mutableStateOf(settingsStore.autoListen) }
     var continuousConversation by remember { mutableStateOf(settingsStore.continuousConversation) }
+    var interruptByTalking by remember { mutableStateOf(settingsStore.interruptByTalking) }
     var screenContext by remember { mutableStateOf(settingsStore.screenContext) }
 
     var isConnected by remember { mutableStateOf(settingsStore.hasAuth) }
@@ -364,6 +365,7 @@ private fun SettingsScreen(
             settingsStore.speakReplies = speakReplies
             settingsStore.autoListen = autoListen
             settingsStore.continuousConversation = continuousConversation
+            settingsStore.interruptByTalking = interruptByTalking
             settingsStore.screenContext = screenContext
             baseUrlInput = normalized
             syncConnectionState()
@@ -592,6 +594,15 @@ private fun SettingsScreen(
                 onCheckedChange = {
                     continuousConversation = it
                     settingsStore.continuousConversation = it
+                },
+            )
+            SwitchRow(
+                title = "Interrupt by talking",
+                subtitle = "Keep the microphone open while a reply is read aloud, so you can talk over it. Turn off if Hermes hears its own voice",
+                checked = interruptByTalking,
+                onCheckedChange = {
+                    interruptByTalking = it
+                    settingsStore.interruptByTalking = it
                 },
             )
             SwitchRow(

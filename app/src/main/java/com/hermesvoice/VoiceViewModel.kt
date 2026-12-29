@@ -329,8 +329,12 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         disarmBargeIn()
     }
 
-    /** Starts listening for speech over the reply of [turn]; without the permission it just does not. */
+    /**
+     * Starts listening for speech over the reply of [turn]; without the permission, or with
+     * "Interrupt by talking" off in Settings, it just does not.
+     */
     private fun armBargeIn(turn: Job) {
+        if (!settingsStore.interruptByTalking) return
         if (bargeInJob?.isActive == true || bargeInUnavailableFor === turn) return
         if (!cardVisible || !turn.isActive) return
         if (!getApplication<Application>().hasPermission(Manifest.permission.RECORD_AUDIO)) return

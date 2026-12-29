@@ -210,6 +210,12 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
     var autoListen: Boolean by booleanPref(KEY_AUTO_LISTEN, false)
     var continuousConversation: Boolean by booleanPref(KEY_CONTINUOUS_CONVERSATION, false)
 
+    /**
+     * Interrupt by talking: keep the microphone open while a spoken reply plays, so speech stops it.
+     * Off by default: on phones whose echo canceller lets the reply through, Hermes hears itself.
+     */
+    var interruptByTalking: Boolean by booleanPref(KEY_INTERRUPT_BY_TALKING, false)
+
     /** Screen context: attach the text of the last other-app screen to each request (§1d). */
     var screenContext: Boolean by booleanPref(KEY_SCREEN_CONTEXT, false)
 
@@ -410,6 +416,7 @@ class SettingsStore internal constructor(private val prefs: SharedPreferences) :
         const val KEY_TOKEN_EXPIRES_AT = "token_expires_at"
         const val KEY_ACCOUNT_LABEL = "account_label"
         const val KEY_SPEAK_REPLIES = "speak_replies"
+        const val KEY_INTERRUPT_BY_TALKING = "interrupt_by_talking"
         const val KEY_AUTO_LISTEN = "auto_listen"
         const val KEY_CONTINUOUS_CONVERSATION = "continuous_conversation"
         const val KEY_SCREEN_CONTEXT = "screen_context"
