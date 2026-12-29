@@ -4,6 +4,16 @@
 
 # Hermes Voice
 
+> [!NOTE]
+> **This is a fork** of [chopperbro1/Hermes-Voice](https://github.com/chopperbro1/Hermes-Voice), maintained by
+> [MrGrindor](https://github.com/MrGrindor) for personal use. All credit for the app goes to the original author;
+> it stays under the original [MIT license](LICENSE). Changes in this fork are listed under
+> [Fork changes](#fork-changes). Please report bugs that also exist upstream there, not here.
+>
+> This fork is signed with a different key than upstream releases, so uninstall the upstream app before installing a
+> build from here.
+
+
 An Android voice-assistant app that makes your **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** the phone's **default digital assistant**.
 
 It targets **GrapheneOS** (AOSP, no Google Play Services, no Google STT/TTS): the app is a thin voice client,
@@ -73,7 +83,8 @@ specs behind these features.
   stops, what you say is recorded from its first word and answered as the next spoken turn. This needs the microphone
   permission and keeps the microphone open while Hermes speaks (Android shows its microphone indicator). It needs the
   phone's echo canceller; if that is unavailable, barge-in stays off. How well echo cancellation works differs per
-  device. Typed turns and the car do not use it.
+  device. Typed turns and the car do not use it. In this fork it is a setting (**Settings → Interrupt by talking**),
+  off by default.
 - **Conversation mode** (off by default; **Settings → Conversation mode**): after the reply to a spoken turn the phone
   listens again by itself, so you can keep talking without tapping the mic. To end it, say just "stop", "stop
   listening", "end (the) conversation", "that's all", "that's it", "goodbye" / "good bye", "bye" or "never mind", tap
@@ -620,3 +631,13 @@ Hermes Voice is MIT-licensed — see [LICENSE](LICENSE) for the full text (copyr
 else in this repository remains MIT-licensed.
 
 Third-party components are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Fork changes
+
+Changes made in this fork, relative to upstream
+[chopperbro1/Hermes-Voice](https://github.com/chopperbro1/Hermes-Voice):
+
+- **Interrupt by talking is a setting, off by default** (`0.6.4-grindor.1`). Upstream always keeps the microphone open
+  while a spoken reply plays. On phones whose echo canceller lets the reply through (especially at high volume),
+  Hermes hears its own voice and answers itself. The new switch in Settings turns barge-in on for phones where the echo
+  canceller is good enough; tapping the mic still stops a reply either way.
